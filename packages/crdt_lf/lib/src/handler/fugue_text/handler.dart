@@ -248,6 +248,13 @@ class CRDTFugueTextHandler extends Handler<FugueTextState> {
     return _cachedOrComputedState()._value;
   }
 
+  /// Returns the current visible nodes with their stable Fugue element IDs.
+  ///
+  /// Index [i] corresponds to visible character [i] in [value]. Use
+  /// [FugueValueNode.id] as a durable anchor that survives concurrent inserts
+  /// and deletes elsewhere in the document.
+  List<FugueValueNode<String>> get nodes => _cachedOrComputedState()._nodes;
+
   /// If the cached state is still valid, returns it.
   ///
   /// Otherwise, computes the state from scratch and updates the cache.
