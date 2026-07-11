@@ -218,7 +218,7 @@ void main() {
       );
 
       expect(
-        doc2.importChanges(changes1),
+        doc2.importChanges(changes1).appliedCount,
         equals(2),
       );
 

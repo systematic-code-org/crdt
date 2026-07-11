@@ -331,7 +331,7 @@ void main() {
         expect(doc1.shouldApplySnapshot(doc2.takeSnapshot()), isTrue);
 
         final changes = doc1.exportChanges();
-        final applied = doc2.importChanges(changes);
+        final applied = doc2.importChanges(changes).appliedCount;
 
         expect(applied, equals(1));
 
@@ -409,11 +409,11 @@ void main() {
 
         // sync changes (partial: doc2 does not have changes from doc3)
         // 1 -> 2
-        expect(doc2.importChanges(doc1.exportChanges()), equals(1));
+        expect(doc2.importChanges(doc1.exportChanges()).appliedCount, equals(1));
         // 2 -> 3
-        expect(doc3.importChanges(doc2.exportChanges()), equals(2));
+        expect(doc3.importChanges(doc2.exportChanges()).appliedCount, equals(2));
         // 3 -> 1
-        expect(doc1.importChanges(doc3.exportChanges()), equals(2));
+        expect(doc1.importChanges(doc3.exportChanges()).appliedCount, equals(2));
 
         // check convergence
         expect(text1.value.length, 3);

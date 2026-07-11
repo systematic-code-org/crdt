@@ -179,7 +179,7 @@ void main() {
       );
 
       // Import in causal order
-      expect(doc.importChanges([a1, a2, b1]), equals(3));
+      expect(doc.importChanges([a1, a2, b1]).appliedCount, equals(3));
 
       // Server knows up to a1 for authorA, and nothing for authorB
       final version = VersionVector({authorA: a1.hlc});
@@ -215,7 +215,7 @@ void main() {
       );
 
       // Try to import in wrong order
-      final imported = doc.importChanges([change3, change2, change1]);
+      final imported = doc.importChanges([change3, change2, change1]).appliedCount;
       expect(imported, equals(3));
       expect(doc.version, equals({change3.id}));
     });
@@ -317,13 +317,13 @@ void main() {
 
         // create and import 1 change -> should emit
         final c = other.createChange(otherOp);
-        final applied = doc.importChanges([c]);
+        final applied = doc.importChanges([c]).appliedCount;
         expect(applied, greaterThan(0));
         await Future<void>.delayed(Duration.zero);
         expect(events.length, 1);
 
         // re-import same change -> 0 applied, no emit
-        final appliedAgain = doc.importChanges([c]);
+        final appliedAgain = doc.importChanges([c]).appliedCount;
         expect(appliedAgain, equals(0));
         await Future<void>.delayed(Duration.zero);
         expect(events.length, 1);
@@ -432,11 +432,11 @@ void main() {
         final imported2 = doc2.import(
           changes: changes,
           pruneHistory: false,
-        );
+        ).appliedCount;
         final imported3 = doc3.import(
           snapshot: snapshot,
           changes: changes,
-        );
+        ).appliedCount;
 
         expect(
           imported2,
@@ -458,7 +458,7 @@ void main() {
         // import with snapshot only (no changes argument)
         final doc5 = CRDTDocument();
         CRDTListHandler<String>(doc5, 'list');
-        expect(doc5.import(snapshot: snapshot), equals(0));
+        expect(doc5.import(snapshot: snapshot).appliedCount, equals(0));
         expect(doc5.exportChanges(), isEmpty);
       });
     });
@@ -485,7 +485,7 @@ void main() {
       );
 
       final imported = doc.importSnapshot(snapshot);
-      final applied = doc.importChanges([change1, change2]);
+      final applied = doc.importChanges([change1, change2]).appliedCount;
 
       expect(imported, isTrue);
       expect(applied, equals(0));
@@ -527,7 +527,7 @@ void main() {
       expect(doc.shouldApplySnapshot(snapshot), isTrue);
 
       final imported = doc.importSnapshot(snapshot);
-      final applied = doc.importChanges([change1, change2, change3]);
+      final applied = doc.importChanges([change1, change2, change3]).appliedCount;
 
       expect(imported, isTrue);
       expect(applied, equals(1));
@@ -589,11 +589,14 @@ void main() {
       expect(imported1, isFalse);
       expect(doc1.importSnapshot(snapshot1), isFalse);
 
-      // import() with an older snapshot should return -1
+      // import() with an older (rejected) snapshot should report an error
+      // and apply nothing.
       final doc3 = CRDTDocument(peerId: author2);
       CRDTListHandler<String>(doc3, 'list');
       doc3.importSnapshot(snapshot2);
-      expect(doc3.import(snapshot: snapshot1), equals(-1));
+      final rejected = doc3.import(snapshot: snapshot1);
+      expect(rejected.appliedCount, equals(0));
+      expect(rejected.errors, isNotEmpty);
     });
 
     test('should prune changes when merge snapshot is called', () {
@@ -732,7 +735,7 @@ void main() {
 
         final data = doc.binaryExportChanges();
         final newDoc = CRDTDocument();
-        final imported = newDoc.binaryImportChanges(data);
+        final imported = newDoc.binaryImportChanges(data).appliedCount;
 
         expect(imported, equals(2));
         expect(newDoc.version, equals(doc.version));
@@ -750,7 +753,7 @@ void main() {
           ..insert(5, ' World');
 
         final bytes = doc1.binaryExportChanges();
-        final applied = doc2.binaryImportChanges(Uint8List.fromList(bytes));
+        final applied = doc2.binaryImportChanges(Uint8List.fromList(bytes)).appliedCount;
         expect(applied, greaterThan(0));
 
         expect(t2.value, equals(t1.value));
@@ -802,10 +805,13 @@ void main() {
 
         final doc2 = CRDTDocument(peerId: PeerId.generate());
         CRDTTextHandler(doc2, 'text');
+        late ImportResult result;
         expect(
-          () => doc2.binaryImportChanges(exported),
-          throwsA(isA<FormatException>()),
+          () => result = doc2.binaryImportChanges(exported),
+          returnsNormally,
         );
+        expect(result.appliedCount, equals(0));
+        expect(result.errors, isNotEmpty);
         // The original handler is untouched.
         expect(t1.value, equals('hello'));
       });
@@ -813,10 +819,13 @@ void main() {
       test('binaryImportChanges rejects empty/short buffer', () {
         final doc = CRDTDocument(peerId: PeerId.generate());
         CRDTTextHandler(doc, 'text');
+        late ImportResult result;
         expect(
-          () => doc.binaryImportChanges(Uint8List(0)),
-          throwsA(isA<FormatException>()),
+          () => result = doc.binaryImportChanges(Uint8List(0)),
+          returnsNormally,
         );
+        expect(result.appliedCount, equals(0));
+        expect(result.errors, isNotEmpty);
       });
     });
 
@@ -879,7 +888,7 @@ void main() {
 
         // server import client changes, server is up to date
         final changesImportedCount =
-            serverDoc.importChanges(clientDoc.exportChanges());
+            serverDoc.importChanges(clientDoc.exportChanges()).appliedCount;
         expect(changesImportedCount, 1);
 
         expect(serverHandler.value, ['Hello', 'World']);
@@ -897,7 +906,7 @@ void main() {
           clientDoc.import(
             snapshot: serverSnapshot,
             changes: serverDoc.exportChanges(),
-          ),
+          ).appliedCount,
           equals(0),
         );
 
@@ -906,13 +915,13 @@ void main() {
             snapshot: serverSnapshot,
             changes: serverDoc.exportChanges(),
             merge: true,
-          ),
+          ).appliedCount,
           equals(0),
         );
 
         expect(clientDoc.exportChanges().length, 1);
         final changesImportedCount =
-            serverDoc.importChanges(clientDoc.exportChanges());
+            serverDoc.importChanges(clientDoc.exportChanges()).appliedCount;
         expect(changesImportedCount, 1);
 
         expect(serverHandler.value, ['Hello', 'World']);
@@ -936,12 +945,12 @@ void main() {
         );
 
         expect(
-          clientDoc.import(changes: serverDoc.exportChanges()),
+          clientDoc.import(changes: serverDoc.exportChanges()).appliedCount,
           equals(1),
         );
 
         expect(
-          serverDoc.import(changes: clientDoc.exportChanges()),
+          serverDoc.import(changes: clientDoc.exportChanges()).appliedCount,
           equals(1),
         );
 
@@ -1180,7 +1189,7 @@ void main() {
           final imported1 = doc.importSnapshot(otherSnap);
           expect(imported1, isTrue);
 
-          final applied = doc.importChanges([otherChange]);
+          final applied = doc.importChanges([otherChange]).appliedCount;
           expect(applied, greaterThan(0));
 
           listHandler
@@ -1221,7 +1230,7 @@ void main() {
             final imported1 = doc.importSnapshot(otherSnap);
             expect(imported1, isTrue);
 
-            final applied = doc.importChanges([otherChange]);
+            final applied = doc.importChanges([otherChange]).appliedCount;
             expect(applied, greaterThan(0));
 
             // Perform handler operations

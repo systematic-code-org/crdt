@@ -724,7 +724,7 @@ class CRDTDocument extends BaseCRDTDocument {
   /// Use [pruneHistory] to prune the history and reduce memory usage.
   ///
   /// {@macro pruning_strategy}
-  int import({
+  ImportResult import({
     Snapshot? snapshot,
     List<Change>? changes,
     bool merge = false,
@@ -733,7 +733,7 @@ class CRDTDocument extends BaseCRDTDocument {
     _ensureNotDisposed('import');
 
     if (snapshot == null && changes == null) {
-      return 0;
+      return const ImportResult.empty();
     }
 
     final changesToImport = changes ?? <Change>[];
@@ -749,7 +749,18 @@ class CRDTDocument extends BaseCRDTDocument {
 
     final imported = importSnapshot(snapshot, pruneHistory: pruneHistory);
     if (!imported) {
-      return -1;
+      return ImportResult(
+        appliedCount: 0,
+        deferred: const <OperationId>[],
+        errors: <ImportError>[
+          ImportError(
+            operationId: null,
+            cause: const FormatException(
+              'Snapshot rejected: not newer than current',
+            ),
+          ),
+        ],
+      );
     }
     return importChanges(changesToImport);
   }
@@ -797,75 +808,138 @@ class CRDTDocument extends BaseCRDTDocument {
 
   /// Imports [Change]s from the compact binary format.
   ///
-  /// Returns the number of [Change]s that were applied.
-  int binaryImportChanges(Uint8List data) {
+  /// Decodes [data] into per-change binary blobs, rebuilds each [Change] and
+  /// forwards them to [importChanges]. The returned [ImportResult] describes
+  /// exactly what happened during the batch: how many changes were applied,
+  /// how many were deferred because of a missing causal dependency, and how
+  /// many failed for a non-causal reason (decode error, corruption, ...).
+  ///
+  /// Errors encountered while decoding a single blob are recorded in
+  /// [ImportResult.errors] with the corresponding [OperationId] when it
+  /// could be recovered, otherwise with a `null` id. The whole call does
+  /// not throw on per-change failures; it only throws for the
+  /// disposed-document check.
+  ImportResult binaryImportChanges(Uint8List data) {
     _ensureNotDisposed('binaryImportChanges');
 
-    final blobs = ChangeCodec.decodeBlobs(data);
-    final changes = <Change>[];
-
-    for (final blob in blobs) {
-      final depsCountRec = UVarint.read(blob, offset: 0);
-      final depsCount = depsCountRec.value;
-      final bytes = Uint8List.sublistView(blob, depsCountRec.nextOffset);
-
-      if (bytes.length < OperationId.byteLength) {
-        throw const FormatException('Truncated change bytes');
-      }
-
-      final id = OperationId.fromUint8List(bytes);
-      final deps = <OperationId>{};
-
-      var cursor = OperationId.byteLength;
-      for (var i = 0; i < depsCount; i += 1) {
-        if (cursor + OperationId.byteLength > bytes.length) {
-          throw const FormatException('Truncated change dependencies');
-        }
-        deps.add(OperationId.fromUint8List(bytes, offset: cursor));
-        cursor += OperationId.byteLength;
-      }
-
-      final payloadBytes = Uint8List.sublistView(bytes, cursor);
-      changes.add(
-        Change.fromPayloadBytes(
-          id: id,
-          deps: deps,
-          author: id.peerId,
-          payloadBytes: payloadBytes,
-        ),
+    final List<Uint8List> blobs;
+    try {
+      blobs = ChangeCodec.decodeBlobs(data);
+    } catch (e) {
+      // Framing-level corruption — no per-change id can be recovered.
+      return ImportResult(
+        appliedCount: 0,
+        deferred: const <OperationId>[],
+        errors: <ImportError>[
+          ImportError(operationId: null, cause: e),
+        ],
       );
     }
 
-    return importChanges(changes);
+    final changes = <Change>[];
+    final decodeErrors = <ImportError>[];
+
+    for (final blob in blobs) {
+      try {
+        final depsCountRec = UVarint.read(blob, offset: 0);
+        final depsCount = depsCountRec.value;
+        final bytes = Uint8List.sublistView(blob, depsCountRec.nextOffset);
+
+        if (bytes.length < OperationId.byteLength) {
+          throw const FormatException('Truncated change bytes');
+        }
+
+        final id = OperationId.fromUint8List(bytes);
+        final deps = <OperationId>{};
+
+        var cursor = OperationId.byteLength;
+        for (var i = 0; i < depsCount; i += 1) {
+          if (cursor + OperationId.byteLength > bytes.length) {
+            throw const FormatException('Truncated change dependencies');
+          }
+          deps.add(OperationId.fromUint8List(bytes, offset: cursor));
+          cursor += OperationId.byteLength;
+        }
+
+        final payloadBytes = Uint8List.sublistView(bytes, cursor);
+        changes.add(
+          Change.fromPayloadBytes(
+            id: id,
+            deps: deps,
+            author: id.peerId,
+            payloadBytes: payloadBytes,
+          ),
+        );
+      } catch (e) {
+        // Per-change decode failure — record and continue with the next blob.
+        decodeErrors.add(ImportError(operationId: null, cause: e));
+      }
+    }
+
+    final inner = importChanges(changes);
+    return ImportResult(
+      appliedCount: inner.appliedCount,
+      deferred: inner.deferred,
+      errors: <ImportError>[...decodeErrors, ...inner.errors],
+    );
   }
 
-  /// Imports [Change]s from another document
+  /// Imports [Change]s from another document.
   ///
-  /// Returns the number of [Change]s that were applied.
-  int importChanges(List<Change> changes) {
+  /// Each change is applied individually. The previous implementation silently
+  /// swallowed every per-change failure in a bare `catch` block; the current
+  /// implementation reports them via [ImportResult]:
+  ///
+  /// - changes that raised [CausallyNotReadyException] (missing dependency)
+  ///   end up in [ImportResult.deferred] and can be retried once the
+  ///   dependency arrives;
+  /// - any other failure (decode / corruption) ends up in [ImportResult.errors]
+  ///   with its original cause.
+  ///
+  /// The batch is never aborted by a single bad change — the remaining
+  /// changes are still attempted, which is the behaviour relied on by
+  /// downstream callers.
+  ImportResult importChanges(List<Change> changes) {
     _ensureNotDisposed('importChanges');
 
     // Sort changes topologically
     final sorted = _topologicalSort(_neverReceived(changes));
 
-    // Apply changes
-    final changedApplied = <Change>[];
+    // Apply changes one by one, collecting outcomes.
+    final appliedIds = <Change>[];
+    final deferred = <OperationId>[];
+    final errors = <ImportError>[];
+
     for (final change in sorted) {
       try {
         if (_internalApplyChange(change)) {
           _updateCacheWithAppliedExternalChange(change);
-          changedApplied.add(change);
+          appliedIds.add(change);
+          continue;
         }
+        // _internalApplyChange returned false: the change was already
+        // present in the store. Not an error, just a no-op.
+      } on CausallyNotReadyException catch (e) {
+        // Missing causal dependency — record and continue with the next
+        // change instead of aborting the whole batch.
+        deferred.add(change.id);
+        errors.add(ImportError(operationId: change.id, cause: e));
       } catch (e) {
-        // Skip changes that can't be applied
+        // Anything else: treat as a non-retryable failure for this change
+        // and keep going.
+        errors.add(ImportError(operationId: change.id, cause: e));
       }
     }
 
-    if (changedApplied.isNotEmpty) {
+    if (appliedIds.isNotEmpty) {
       _emitUpdate();
     }
 
-    return changedApplied.length;
+    return ImportResult(
+      appliedCount: appliedIds.length,
+      deferred: deferred,
+      errors: errors,
+    );
   }
 
   /// Create a history session from the current state.
