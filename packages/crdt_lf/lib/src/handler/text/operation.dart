@@ -28,7 +28,7 @@ class _TextOperationFactory {
 }
 
 class _TextInsertOperation extends Operation {
-  const _TextInsertOperation({
+  _TextInsertOperation({
     required this.index,
     required this.text,
     required super.id,
@@ -100,7 +100,7 @@ class _TextInsertOperation extends Operation {
 }
 
 class _TextDeleteOperation extends Operation {
-  const _TextDeleteOperation({
+  _TextDeleteOperation({
     required this.index,
     required this.count,
     required super.id,
@@ -161,7 +161,7 @@ class _TextDeleteOperation extends Operation {
 }
 
 class _TextUpdateOperation extends Operation {
-  const _TextUpdateOperation({
+  _TextUpdateOperation({
     required this.index,
     required this.text,
     required super.id,

@@ -28,7 +28,7 @@ class _MapOperationFactory<T> {
 }
 
 class _MapInsertOperation<T> extends Operation {
-  const _MapInsertOperation({
+  _MapInsertOperation({
     required this.key,
     required this.value,
     required this.valueCodec,
@@ -111,7 +111,7 @@ class _MapInsertOperation<T> extends Operation {
 }
 
 class _MapDeleteOperation<T> extends Operation {
-  const _MapDeleteOperation({
+  _MapDeleteOperation({
     required this.key,
     required super.id,
     required super.type,
@@ -163,7 +163,7 @@ class _MapDeleteOperation<T> extends Operation {
 }
 
 class _MapUpdateOperation<T> extends Operation {
-  const _MapUpdateOperation({
+  _MapUpdateOperation({
     required this.key,
     required this.value,
     required this.valueCodec,

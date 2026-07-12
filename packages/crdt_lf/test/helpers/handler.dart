@@ -31,7 +31,7 @@ class TestHandler extends Handler<dynamic> {
 /// A test operation for CRDT operations
 class TestOperation extends Operation {
   /// Create a new test operation
-  const TestOperation({
+  TestOperation({
     required super.id,
     required super.type,
   });

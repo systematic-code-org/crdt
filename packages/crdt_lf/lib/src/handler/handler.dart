@@ -62,6 +62,14 @@ abstract class Handler<T>
     for (final change in changes) {
       final operation = operationFactory(change.payloadBytes());
       if (operation != null) {
+        // Thread the enclosing Change's HLC into the Operation so
+        // HLC-aware handlers (see Operation.hlc) can compare it against
+        // the per-key HLC currently recorded for the affected entry. This
+        // is what makes snapshot+tail reconstruction convergent even when
+        // the snapshot baseline does not carry per-key HLC for the
+        // affected key (the F-D fix).
+        operation.hlc = change.hlc;
+        operation.author = change.author;
         operations.add(operation);
       }
     }

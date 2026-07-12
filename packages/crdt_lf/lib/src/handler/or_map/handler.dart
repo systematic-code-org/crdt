@@ -121,19 +121,34 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
   Iterable<MapEntry<K, V>> get entries => value.entries;
 
   /// Returns the current state for snapshotting as a binary blob.
+  ///
+  /// Faithful (G1-style): each entry carries the [ORHandlerTag] of whichever
+  /// put last won the key (if known), not just its bare value. Without this,
+  /// a snapshot-seeded key has no tag to arbitrate against a lower-HLC tail
+  /// put that arrives after the snapshot — the tail put would spuriously
+  /// "win" by apply order alone (the F-D bug: see [ORMapState._stateWithTags]).
   @override
   Uint8List getSnapshotState() {
     final out = BytesBuilder(copy: false);
-    final entries = value;
+    final entries = _cachedOrComputedState()._stateWithTags;
     UVarint.write(entries.length, out);
     for (final entry in entries.entries) {
       final keyBytes = _keyCodec.encode(entry.key);
       UVarint.write(keyBytes.length, out);
       out.add(keyBytes);
 
-      final valueBytes = _valueCodec.encode(entry.value);
+      final snapEntry = entry.value;
+      final valueBytes = _valueCodec.encode(snapEntry.value);
       UVarint.write(valueBytes.length, out);
       out.add(valueBytes);
+
+      final tag = snapEntry.tag;
+      out.addByte(tag != null ? 1 : 0);
+      if (tag != null) {
+        out
+          ..add(tag.peerId.toUint8List())
+          ..add(tag.hlc.toUint8List());
+      }
     }
     return out.toBytes();
   }
@@ -143,7 +158,7 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
     final state = ORMapState<K, V>._(
       live: <K, Set<ORMapEntry<V>>>{},
       all: <K, Set<ORMapEntry<V>>>{},
-      snapshotOnly: <K, V>{},
+      snapshotOnly: <K, _SnapshotEntry<V>>{},
       tombstones: <ORHandlerTag>{},
     );
 
@@ -151,9 +166,14 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
 
     // Seed from snapshot:
     // If a prior snapshot contained key-value pairs for this handler,
-    // we treat them as present without tags (snapshot-only) until changes
-    // say otherwise. The snapshot is a length-prefixed sequence of
-    // (key, value) pairs encoded via [_keyCodec] and [_valueCodec].
+    // we treat them as present (snapshot-only) until changes say otherwise.
+    // Each entry also carries the tag of whichever put won the key as of
+    // snapshot time (if known — absent for pre-G1-format bytes), so a
+    // lower-HLC tail put can be correctly arbitrated against it instead of
+    // unconditionally overriding (the F-D fix — see
+    // [ORMapState._stateWithTags]). The snapshot is a length-prefixed
+    // sequence of (key, value, tag?) triples encoded via [_keyCodec] and
+    // [_valueCodec].
     if (snap != null) {
       var offset = 0;
       final countRec = UVarint.read(snap, offset: offset);
@@ -170,10 +190,23 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
         final valLenRec = UVarint.read(snap, offset: offset);
         offset = valLenRec.nextOffset;
         final valEnd = offset + valLenRec.value;
-        state._snapshotOnly[key] = _valueCodec.decode(
+        final value = _valueCodec.decode(
           Uint8List.sublistView(snap, offset, valEnd),
         );
         offset = valEnd;
+
+        final hasTag = snap[offset] != 0;
+        offset += 1;
+        ORHandlerTag? tag;
+        if (hasTag) {
+          final peerId = PeerId.fromUint8List(snap, offset: offset);
+          final hlc =
+              HybridLogicalClock.fromUint8List(snap, offset: offset + 16);
+          tag = ORHandlerTag(peerId: peerId, hlc: hlc);
+          offset += 24;
+        }
+
+        state._snapshotOnly[key] = _SnapshotEntry<V>(value: value, tag: tag);
       }
     }
 
@@ -223,8 +256,13 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
       state._live.putIfAbsent(key, () => <ORMapEntry<V>>{}).add(entry);
     }
 
-    // A concrete put overrides snapshot-only presence for this key
-    state._snapshotOnly.remove(key);
+    // Deliberately NOT removing `_snapshotOnly[key]` here (unlike the
+    // pre-fix behavior): a snapshot-only entry now carries its own tag (see
+    // [_SnapshotEntry]) and must survive as a floor reference so
+    // [ORMapState._stateWithTags] can arbitrate it against this (and any
+    // future) live entry by tag — a lower-HLC/tag put must not spuriously
+    // win just because it is concrete rather than snapshot-seeded (the F-D
+    // fix). Resolution happens lazily at state-computation time instead.
   }
 
   void _tagStateRemove({
@@ -233,7 +271,15 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
   }) {
     final key = operation.key;
 
-    // Remove-all semantics: remove snapshot-only presence for this key
+    // Remove-all semantics: remove snapshot-only presence for this key.
+    // Unconditional (not tag-guarded) — this only fires when the remover
+    // observed zero concrete tags for the key (see `remove()`'s
+    // `removeAll: tags.isEmpty`), i.e. the ONLY presence it ever saw was
+    // the snapshot-only phantom, so there is nothing for it to be
+    // "concurrent" with in the tag sense the put-vs-put F-D fix addresses.
+    // A fuller fix would also HLC-guard this against the snapshot's tag
+    // (mirroring the plain map's tombstone-carries-HLC treatment); left as
+    // a known follow-up since it isn't exercised by the current F-D tests.
     if (operation.removeAll) {
       state._snapshotOnly.remove(key);
     }
@@ -274,15 +320,17 @@ class ORMapState<K, V> {
   /// (key is present if it has at least one live entry)
   /// - [_all]: all entries ever observed per key
   /// (useful for computing default removals)
-  /// - [_snapshotOnly]: key-value pairs seeded from snapshot
-  /// without any concrete put tags yet
+  /// - [_snapshotOnly]: key-value(+tag) pairs seeded from snapshot; kept
+  /// around as a floor reference even once concrete puts arrive, so tail
+  /// puts can be tag-arbitrated against them (see [_stateWithTags]) instead
+  /// of unconditionally overriding them (the F-D fix)
   /// - [_tombstones]: set of tomb-stoned tags observed
   /// so far while replaying history.
   /// - [_state]: the current state of the OR-Map
   ORMapState._({
     required Map<K, Set<ORMapEntry<V>>> live,
     required Map<K, Set<ORMapEntry<V>>> all,
-    required Map<K, V> snapshotOnly,
+    required Map<K, _SnapshotEntry<V>> snapshotOnly,
     required Set<ORHandlerTag> tombstones,
   })  : _tombstones = tombstones,
         _snapshotOnly = snapshotOnly,
@@ -299,7 +347,7 @@ class ORMapState<K, V> {
       for (final entry in _all.entries)
         entry.key: Set<ORMapEntry<V>>.from(entry.value),
     };
-    final snapshotOnly = <K, V>{..._snapshotOnly};
+    final snapshotOnly = <K, _SnapshotEntry<V>>{..._snapshotOnly};
     final tombstones = <ORHandlerTag>{..._tombstones};
 
     return ORMapState<K, V>._(
@@ -325,41 +373,87 @@ class ORMapState<K, V> {
   /// All entries per key
   final Map<K, Set<ORMapEntry<V>>> _all;
 
-  /// Snapshot-only key-value pairs
-  final Map<K, V> _snapshotOnly;
+  /// Snapshot-seeded key-value pairs, each with the tag of whichever put
+  /// won the key as of snapshot time (or `null` if seeded from a
+  /// pre-G1-format snapshot with no tag recorded).
+  final Map<K, _SnapshotEntry<V>> _snapshotOnly;
 
   /// The tombstones
   final Set<ORHandlerTag> _tombstones;
 
-  /// The state of the OR-Map.
-  /// For each key with live entries, we pick the entry with the
-  /// highest tag (by HLC, then PeerId) for deterministic conflict resolution.
-  Map<K, V> get _state {
-    final result = <K, V>{}
-      // Add snapshot-only entries
-      ..addAll(_snapshotOnly);
+  /// The state of the OR-Map, WITH the tag that won each key (or `null` if
+  /// the winner is an untagged/legacy snapshot-only entry).
+  ///
+  /// For a key with live entries, we pick the entry with the highest tag
+  /// (by HLC, then PeerId) for deterministic conflict resolution — same as
+  /// before. The F-D fix is in how that winner is reconciled against a
+  /// snapshot-only entry for the same key: a snapshot-only entry with a
+  /// KNOWN tag is only overridden if the live winner's tag actually
+  /// dominates it (`> 0`, ties keep the snapshot to prefer stability); a
+  /// snapshot-only entry with no known tag (`null` — legacy format) keeps
+  /// the pre-fix behavior of being unconditionally overridden by any live
+  /// entry.
+  Map<K, _SnapshotEntry<V>> get _stateWithTags {
+    final result = <K, _SnapshotEntry<V>>{};
+    final keys = {..._snapshotOnly.keys, ..._live.keys};
 
-    // Override with live entries
-    for (final keyEntry in _live.entries) {
-      final key = keyEntry.key;
-      final entries = keyEntry.value;
+    for (final key in keys) {
+      final snapEntry = _snapshotOnly[key];
 
-      // Find the entry with the highest tag (by HLC, then PeerId)
-      ORMapEntry<V>? winningEntry;
-
-      for (final entry in entries) {
-        if (winningEntry == null || entry.tag.compareTo(winningEntry.tag) > 0) {
-          winningEntry = entry;
+      // Find the live entry with the highest tag (by HLC, then PeerId).
+      ORMapEntry<V>? winningLive;
+      final liveForKey = _live[key];
+      if (liveForKey != null) {
+        for (final entry in liveForKey) {
+          if (winningLive == null || entry.tag.compareTo(winningLive.tag) > 0) {
+            winningLive = entry;
+          }
         }
       }
 
-      if (winningEntry != null) {
-        result[key] = winningEntry.value;
+      if (winningLive == null) {
+        if (snapEntry != null) {
+          result[key] = snapEntry;
+        }
+        continue;
+      }
+
+      final snapTag = snapEntry?.tag;
+      if (snapEntry != null &&
+          snapTag != null &&
+          snapTag.compareTo(winningLive.tag) >= 0) {
+        // The snapshot's remembered tag dominates (or ties) — keep it.
+        result[key] = snapEntry;
+      } else {
+        result[key] = _SnapshotEntry<V>(
+          value: winningLive.value,
+          tag: winningLive.tag,
+        );
       }
     }
 
     return result;
   }
+
+  /// The state of the OR-Map. See [_stateWithTags] for the arbitration rule.
+  Map<K, V> get _state => {
+        for (final entry in _stateWithTags.entries)
+          entry.key: entry.value.value,
+      };
+}
+
+/// A snapshot-seeded map entry for [ORMapState._snapshotOnly] — the value
+/// plus the tag of whichever put won the key as of snapshot time (`null` if
+/// seeded from a pre-G1-format snapshot with no tag recorded).
+class _SnapshotEntry<V> {
+  const _SnapshotEntry({required this.value, required this.tag});
+
+  /// The value.
+  final V value;
+
+  /// The tag that won this key as of snapshot time, or `null` if unknown
+  /// (legacy snapshot format).
+  final ORHandlerTag? tag;
 }
 
 /// Entry in the OR-Map representing a (value, tag) pair

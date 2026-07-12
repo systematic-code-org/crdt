@@ -38,6 +38,7 @@
 import 'package:crdt_lf/crdt_lf.dart';
 import 'package:hlc_dart/hlc_dart.dart';
 import 'package:test/test.dart';
+
 void main() {
   group('CRDTMapHandler F-D convergence', () {
     test(
@@ -52,8 +53,7 @@ void main() {
         peerId: peerA,
         initialClock: HybridLogicalClock.initialize(),
       );
-      final mapA = CRDTMapHandler<String>(docA, 'm')
-        ..set('k', 'seed-from-A');
+      final mapA = CRDTMapHandler<String>(docA, 'm')..set('k', 'seed-from-A');
 
       // Replica B: receives the seed, then makes its own lower-HLC write.
       final docB = CRDTDocument(
@@ -73,8 +73,7 @@ void main() {
       // touch our map state but DO advance A's HLC via the change-receive
       // path on import). After this, A's next local event will have a
       // HIGHER HLC than B's write.
-      final tickPeer =
-          PeerId.parse('99999999-9999-4999-8999-999999999999');
+      final tickPeer = PeerId.parse('99999999-9999-4999-8999-999999999999');
       for (var i = 0; i < 10; i++) {
         // Build a real Map change on a fresh map handler so the change
         // payload is well-formed; the handler isn't installed on docA, so
@@ -121,8 +120,7 @@ void main() {
       expect(
         mapRecon.value,
         equals(mapGround.value),
-        reason:
-            'F-D bug: snapshot+tail must converge with full replay. '
+        reason: 'F-D bug: snapshot+tail must converge with full replay. '
             'Recon=${mapRecon.value}, ground=${mapGround.value}',
       );
       // And the winner must be one of the two concurrent writes.
@@ -148,7 +146,10 @@ void main() {
       );
       final mapA = CRDTMapHandler<String>(docA, 'm')..set('k', 'vA');
 
-      // B receives the seed (k=vA), then deletes concurrently.
+      // B receives the seed (k=vA), then deletes concurrently — with a LOW
+      // HLC (this happens right after receiving the seed, before A's clock
+      // is ticked ahead below, so B's delete is genuinely causally EARLIER
+      // than A's eventual re-insert).
       final docB = CRDTDocument(
         peerId: peerB,
         initialClock: HybridLogicalClock.initialize(),
@@ -157,10 +158,17 @@ void main() {
       docB.importChanges(docA.exportChanges());
       expect(mapB.value['k'], 'vA');
 
-      // Tick A's clock well ahead so the k=vA insert HLC dominates B's
-      // upcoming delete.
-      final tickPeer =
-          PeerId.parse('99999999-9999-4999-8999-999999999999');
+      // B's lower-HLC delete (concurrent with — and causally earlier than —
+      // A's re-insert below; B never observes it).
+      mapB.delete('k');
+
+      // Tick A's clock well ahead so A's NEXT write to 'k' gets a HLC that
+      // genuinely dominates B's already-created delete above. (Ticking
+      // BEFORE this point would be pointless: an operation's HLC is fixed
+      // at creation and is never retroactively bumped by a later clock
+      // advance — so A's re-insert below, not the original seed, is what
+      // must happen after the ticks.)
+      final tickPeer = PeerId.parse('99999999-9999-4999-8999-999999999999');
       for (var i = 0; i < 10; i++) {
         final tmpDoc = CRDTDocument(peerId: tickPeer);
         CRDTMapHandler<String>(tmpDoc, 'tick-target')..set('t', 't$i');
@@ -168,10 +176,11 @@ void main() {
         tmpDoc.dispose();
       }
 
-      // B's lower-HLC delete.
-      mapB.delete('k');
+      // A's higher-HLC re-insert of 'k' (fresh insert operation, new HLC —
+      // this is what the snapshot below actually bakes).
+      mapA.set('k', 'vA');
 
-      // Snapshot A — bakes vA.
+      // Snapshot A — bakes the higher-HLC re-insert of vA.
       final snapshot = docA.takeSnapshot(pruneHistory: false);
 
       // Reconstruction: fresh doc, A's snapshot, B's delete as tail op.
@@ -196,8 +205,7 @@ void main() {
       expect(
         mapRecon.value,
         equals(mapGround.value),
-        reason:
-            'F-D bug: lower-HLC delete must not remove higher-HLC insert. '
+        reason: 'F-D bug: lower-HLC delete must not remove higher-HLC insert. '
             'Recon=${mapRecon.value}, ground=${mapGround.value}',
       );
       // The winning value must be 'vA' (insert dominates delete).
@@ -229,9 +237,20 @@ void main() {
       docB.importChanges(docA.exportChanges());
       expect(mapB.value['k'], 1);
 
-      // Tick A's clock ahead.
-      final tickPeer =
-          PeerId.parse('99999999-9999-4999-8999-999999999999');
+      // B's concurrent lower-HLC put — deliberately BEFORE A's tick loop
+      // and re-put below, so B's tag is genuinely (not just by a wall-clock
+      // race) causally earlier than A's eventual higher-tag put. (Ticking
+      // AFTER this point, then having A re-put, mirrors the plain-map
+      // delete-vs-insert fix: an op's tag/HLC is fixed at creation and
+      // isn't retroactively bumped by a later clock advance elsewhere, so
+      // relying on program-order alone without an intervening tick — as an
+      // earlier version of this test did — races real wall-clock time and
+      // is flaky.)
+      mapB.put('k', 2);
+
+      // Tick A's clock ahead so A's NEXT put gets a tag that genuinely
+      // dominates B's already-created put above.
+      final tickPeer = PeerId.parse('99999999-9999-4999-8999-999999999999');
       for (var i = 0; i < 10; i++) {
         final tmpDoc = CRDTDocument(peerId: tickPeer);
         CRDTMapHandler<String>(tmpDoc, 'tick-target')..set('t', 't$i');
@@ -239,11 +258,9 @@ void main() {
         tmpDoc.dispose();
       }
 
-      // A higher-HLC put.
+      // A's higher-tag put (fresh put, new tag — this is what the snapshot
+      // below actually bakes).
       mapA.put('k', 100);
-
-      // B's concurrent lower-HLC put.
-      mapB.put('k', 2);
 
       final snapshot = docA.takeSnapshot(pruneHistory: false);
 

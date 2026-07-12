@@ -28,7 +28,7 @@ class _ORSetOperationFactory<T> {
 /// Add operation for OR-Set
 /// It adds a new unique tag for the provided value.
 class _ORSetAddOperation<T> extends Operation {
-  const _ORSetAddOperation({
+  _ORSetAddOperation({
     required this.value,
     required this.tag,
     required this.valueCodec,
@@ -111,7 +111,7 @@ class _ORSetAddOperation<T> extends Operation {
 /// Remove operation for OR-Set
 /// It tombstones the provided tags that were observed for a value.
 class _ORSetRemoveOperation<T> extends Operation {
-  const _ORSetRemoveOperation({
+  _ORSetRemoveOperation({
     required this.value,
     required this.tags,
     required this.removeAll,

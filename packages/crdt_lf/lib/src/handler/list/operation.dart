@@ -28,7 +28,7 @@ class _ListOperationFactory<T> {
 }
 
 class _ListInsertOperation<T> extends Operation {
-  const _ListInsertOperation({
+  _ListInsertOperation({
     required this.index,
     required this.value,
     required this.valueCodec,
@@ -101,7 +101,7 @@ class _ListInsertOperation<T> extends Operation {
 }
 
 class _ListDeleteOperation<T> extends Operation {
-  const _ListDeleteOperation({
+  _ListDeleteOperation({
     required this.index,
     required this.count,
     required super.id,
@@ -159,7 +159,7 @@ class _ListDeleteOperation<T> extends Operation {
 }
 
 class _ListUpdateOperation<T> extends Operation {
-  const _ListUpdateOperation({
+  _ListUpdateOperation({
     required this.index,
     required this.value,
     required this.valueCodec,
