@@ -87,11 +87,16 @@ class CRDTFugueTextHandler extends Handler<FugueTextState> {
   int _nextCounter() {
     if (_counter == null) {
       var max = -1;
-      for (final node in _initialState()) {
-        final id = node.id;
-        if (!id.isNull && id.replicaID == doc.peerId) {
-          final c = id.counter!;
-          if (c > max) max = c;
+      final snapshot = lastSnapshot();
+      if (snapshot != null) {
+        final tree = FugueTree<String>.fromJson(
+          jsonDecode(utf8.decode(snapshot)) as Map<String, dynamic>,
+        );
+        for (final id in tree.allNodeIds) {
+          if (!id.isNull && id.replicaID == doc.peerId) {
+            final c = id.counter!;
+            if (c > max) max = c;
+          }
         }
       }
       for (final op in operations()) {
@@ -279,57 +284,8 @@ class CRDTFugueTextHandler extends Handler<FugueTextState> {
 
   @override
   Uint8List getSnapshotState() {
-    final List<FugueValueNode<String>> nodes;
-    if (cachedState != null) {
-      nodes = cachedState!._nodes;
-    } else {
-      final state = _computeState();
-      updateCachedState(state);
-      nodes = state._nodes;
-    }
-    return _encodeSnapshotNodes(nodes);
-  }
-
-  static Uint8List _encodeSnapshotNodes(List<FugueValueNode<String>> nodes) {
-    final out = BytesBuilder(copy: false);
-    UVarint.write(nodes.length, out);
-    for (final node in nodes) {
-      final idBytes = node.id.toBytes();
-      UVarint.write(idBytes.length, out);
-      out.add(idBytes);
-
-      final valueBytes = utf8.encode(node.value);
-      UVarint.write(valueBytes.length, out);
-      out.add(valueBytes);
-    }
-    return out.toBytes();
-  }
-
-  static List<FugueValueNode<String>> _decodeSnapshotNodes(Uint8List bytes) {
-    var offset = 0;
-    final countRec = UVarint.read(bytes, offset: offset);
-    offset = countRec.nextOffset;
-    final nodes = <FugueValueNode<String>>[];
-    for (var i = 0; i < countRec.value; i += 1) {
-      final idLenRec = UVarint.read(bytes, offset: offset);
-      offset = idLenRec.nextOffset;
-      final idEnd = offset + idLenRec.value;
-      final id = FugueElementID.fromBytes(
-        Uint8List.sublistView(bytes, offset, idEnd),
-      );
-      offset = idEnd;
-
-      final valLenRec = UVarint.read(bytes, offset: offset);
-      offset = valLenRec.nextOffset;
-      final valEnd = offset + valLenRec.value;
-      final value = utf8.decode(
-        Uint8List.sublistView(bytes, offset, valEnd),
-      );
-      offset = valEnd;
-
-      nodes.add(FugueValueNode<String>(id: id, value: value));
-    }
-    return nodes;
+    final state = _cachedOrComputedState();
+    return utf8.encode(jsonEncode(state._tree.toJson()));
   }
 
   /// Gets the length of the text
@@ -337,17 +293,16 @@ class CRDTFugueTextHandler extends Handler<FugueTextState> {
 
   /// Computes the current state of the text from document operations
   FugueTextState _computeState() {
-    final state = FugueTextState.empty();
-
-    // Insert initial state
-    state._tree.iterableInsert(0, _initialState());
-
-    // Get all operations from the document
+    final snapshot = lastSnapshot();
+    final tree = snapshot == null
+        ? FugueTree<String>.empty()
+        : FugueTree<String>.fromJson(
+            jsonDecode(utf8.decode(snapshot)) as Map<String, dynamic>,
+          );
+    final state = FugueTextState(tree: tree);
     for (final operation in operations()) {
       _applyTreeOperation(state._tree, operation);
     }
-
-    // Return the resulting text
     return state..resolve();
   }
 
@@ -391,15 +346,6 @@ class CRDTFugueTextHandler extends Handler<FugueTextState> {
         );
       }
     }
-  }
-
-  /// Gets the initial state of the text
-  List<FugueValueNode<String>> _initialState() {
-    final snapshot = lastSnapshot();
-    if (snapshot == null) {
-      return [];
-    }
-    return _decodeSnapshotNodes(snapshot);
   }
 
   // Cache is updated directly after local ops; no private invalidator needed
