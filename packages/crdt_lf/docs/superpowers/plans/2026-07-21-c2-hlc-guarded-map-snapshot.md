@@ -15,7 +15,7 @@
 - **Mergeability:** change only `map/operation.dart`, `map/handler.dart`, `or_map/handler.dart`. Do **not** touch the shared `Operation` base, `Handler`, `operations()`, or any other handler.
 - **Tests:** this is our fork — add thorough tests; every new behavior gets a test.
 - **Tag wire layout (reuse OR-map's exactly):** `peerId.toUint8List()` (16 bytes) then `hlc.toUint8List()` (8 bytes) = 24 bytes; decode via `PeerId.fromUint8List(body, offset: o)` and `HybridLogicalClock.fromUint8List(body, offset: o + 16)`.
-- **Floor tag:** `ORHandlerTag(hlc: HybridLogicalClock.initialize(), peerId: PeerId.empty())`. Detector: a tag is a floor iff `tag.peerId == PeerId.empty()` (no real op/snapshot ever uses the empty peer). Arbitration uses an explicit `isFloor` flag derived once at the boundary.
+- **Floor tag:** `ORHandlerTag(hlc: HybridLogicalClock.initialize(), peerId: PeerId.parse('00000000-0000-4000-8000-000000000000'))`. **Do NOT use `PeerId.empty()`** — its `toUint8List()` throws, which crashes any snapshot that bakes a floor entry (confirmed by the plan's Sonnet review). The reserved all-zero UUID is valid v4 format, serializes through `to/fromUint8List`, and its string sorts before every generated peer. Detector: a tag is a floor iff `tag.peerId == <reserved floor peer>`. Arbitration uses an explicit `isFloor` flag derived once at the boundary, never the tag value alone.
 - **Snapshot format discriminator:** new format = byte `0x00` + version byte `0x01` + payload. A blob that is empty, or exactly `[0x00]`, is a legacy empty map. First byte `0x00` with length ≥ 2 ⇒ new format. Any other first byte ⇒ legacy (its entries get the floor tag).
 
 ---
@@ -44,16 +44,23 @@ import 'package:hlc_dart/hlc_dart.dart';
 Inside `class CRDTMapHandler<T>`, add the floor tag and the tag factory (place near the top of the class body, after the fields):
 
 ```dart
-/// Floor tag for legacy (tagless) entries/ops: strictly loses to any real
-/// tag. `PeerId.empty()` sorts before every real UUID peer; `(0,0)` is the
-/// global-minimum HLC. Detected via [_isFloorTag].
+/// Reserved, serializable floor peer for legacy (tagless) entries/ops. A
+/// valid v4 UUID with an all-zero node, so `toUint8List()` works (unlike
+/// `PeerId.empty()`, which throws) and its string sorts before every
+/// generated peer.
+static final PeerId _floorPeer =
+    PeerId.parse('00000000-0000-4000-8000-000000000000');
+
+/// Floor tag: strictly loses to any real tag. `(0,0)` is the global-minimum
+/// HLC. Detected via [_isFloorTag]; arbitration uses the explicit `isFloor`
+/// flag, never this value directly.
 static final ORHandlerTag _floorTag = ORHandlerTag(
   hlc: HybridLogicalClock.initialize(),
-  peerId: PeerId.empty(),
+  peerId: _floorPeer,
 );
 
 /// True iff [tag] is a floor tag (legacy / tagless origin).
-static bool _isFloorTag(ORHandlerTag tag) => tag.peerId == PeerId.empty();
+static bool _isFloorTag(ORHandlerTag tag) => tag.peerId == _floorPeer;
 
 /// Produces a fresh causal tag for a local mutation, mirroring
 /// `CRDTORMapHandler._tag()`.
@@ -288,6 +295,8 @@ The core of the fix. Replaces the plain map's `Map<String,T>` internal state wit
 
 **Files:**
 - Modify: `lib/src/handler/map/handler.dart`
+- Modify: `test/handler/map/handler_test.dart` (rewrite 3 assertions pinning old semantics — Step 5b)
+- Modify: `test/handler/nested_time_travel_test.dart` (fix a compile break the type-param switch causes — Step 5c)
 - Test: `test/map_fd_convergence_test.dart` (existing — must go green), `test/handler/map/tagged_state_test.dart` (create)
 
 **Interfaces:**
@@ -469,6 +478,80 @@ Operation? compound(Operation accumulator, Operation current) {
 
 Keep the existing `_keyOf` helper unchanged. Delete the old kind-folding branches.
 
+- [ ] **Step 5b: Rewrite the three existing `handler_test.dart` assertions that pin the OLD semantics**
+
+The new `update`-creates-on-absent and `compound`-returns-`current` behavior is
+deliberate (see spec). Three assertions in `test/handler/map/handler_test.dart`
+encode the old behavior and must be updated (verified failing by the plan's
+Sonnet review):
+
+1. **Concurrent set/delete/update test** — `update('c', 'World!')` on an absent
+   key now creates `c`. Change line 148 and add a value check:
+
+   ```dart
+   // was: expect(handler1.value.keys, isNot(containsAll(['c'])));
+   expect(handler1.value.keys, containsAll(['c']));
+   expect(handler1.value['c'], 'World!');
+   ```
+
+2. **`update + update on missing key stays absent`** (≈lines 307-317) — the key
+   is now created; rename and fix the assertion:
+
+   ```dart
+   test('update + update on missing key now creates it (tag-max write)', () {
+     final doc = freshDoc();
+     final handler = CRDTMapHandler<String>(doc, 'map1');
+     doc.runInTransaction(() {
+       handler
+         ..update('k', 'v1')
+         ..update('k', 'v2');
+     });
+     expect(handler.value, {'k': 'v2'});
+     expect(doc.exportChanges().length, 1);
+   });
+   ```
+
+3. **`delete + update on existing key -> absent`** (≈lines 345-356) — `compound`
+   returns `current` (the `update`), which resurrects; rename and fix:
+
+   ```dart
+   test('delete + update on existing key now resurrects (update wins)', () {
+     final doc = freshDoc();
+     final handler = CRDTMapHandler<String>(doc, 'map1')..set('k', 'v0');
+     final before = doc.exportChanges().length;
+     doc.runInTransaction(() {
+       handler
+         ..delete('k')
+         ..update('k', 'v2');
+     });
+     expect(handler.value, {'k': 'v2'});
+     expect(doc.exportChanges().length, before + 1);
+   });
+   ```
+
+   (The neighboring `update + delete -> absent`, `delete + set -> present`, and
+   `delete + delete -> absent` tests are unchanged: their `current` op is a
+   delete/set that already matches the new behavior.)
+
+- [ ] **Step 5c: Fix the `nested_time_travel_test.dart` compile break**
+
+Switching the class's supertype to `Handler<Map<String, _MapEntry<T>>>` changes
+the inherited `Handler<T>` of the subclass `CRDTMapRefHandler`, so an explicit
+second type argument naming the old state type no longer matches (and the new
+one, `_MapEntry`, is private and unnameable). Drop the explicit type arguments
+and let inference pick them (verified by the Sonnet review):
+
+```dart
+// was: session.getHandler<CRDTMapRefHandler, Map<String, HandlerRef>>(
+//        (d) => CRDTMapRefHandler(d, 'root'),
+//      );
+final viewRoot = session.getHandler((d) => CRDTMapRefHandler(d, 'root'));
+```
+
+Run: `dart analyze lib test` — expected: zero `error`-level issues. If any other
+call site names the map handler's state type explicitly, apply the same
+drop-the-type-args fix (grep `getHandler<.*Map`).
+
 - [ ] **Step 6: Rewrite `getSnapshotState` and `_initialState` (faithful, `0x00`-versioned)**
 
 ```dart
@@ -638,17 +721,70 @@ test('warm-cache same-key transaction then snapshot converges (B1)', () {
 });
 ```
 
-Write the remaining cases (1, 3, 4, 5, 6) in the same file following the spec's testing list, each asserting `mapRecon.value == mapGround.value`. For test 3 also assert `map.update('missing', 'x')` results in `map.value['missing'] == 'x'` (the new create-on-absent semantic). For test 6, build a legacy snapshot blob by hand (`UVarint` count + key/value pairs, no `0x00` prefix) and confirm `importSnapshot` + a real tail op yields the real op's value.
+Write the remaining cases (1, 3, 4, 5) in the same file following the spec's testing list, each asserting `mapRecon.value == mapGround.value`. For test 3 also assert `map.update('missing', 'x')` results in `map.value['missing'] == 'x'` (the new create-on-absent semantic).
+
+Test 6 (legacy value-only snapshot) is load-bearing for the floor-tag
+serialization fix and must be written out in full — a legacy blob has NO `0x00`
+prefix (first byte is the UVarint count), decodes to floor entries, and a real
+tail op must beat the floor, and re-snapshotting must NOT crash:
+
+```dart
+import 'dart:convert';
+import 'dart:typed_data';
+// ... (crdt_lf, hlc_dart, test imports as above)
+
+test('legacy value-only snapshot: real op beats floor, and re-snapshot works',
+    () {
+  // Hand-build a legacy blob: UVarint count=1, then keyLen+key, valLen+value.
+  final out = BytesBuilder(copy: false);
+  UVarint.write(1, out); // count (first byte is NOT 0x00)
+  final keyBytes = utf8.encode('k');
+  UVarint.write(keyBytes.length, out);
+  out.add(keyBytes);
+  final valBytes = utf8.encode('"legacy"'); // JsonValueCodec<String> encoding
+  UVarint.write(valBytes.length, out);
+  out.add(valBytes);
+  final legacyBlob = out.toBytes();
+
+  // Wrap it in a Snapshot for handler id 'm'. Use the document's snapshot
+  // import path: construct a Snapshot whose handler-state map has 'm' ->
+  // legacyBlob. (Use the same Snapshot construction helper the other
+  // importSnapshot tests use; see test/ for the existing pattern.)
+  final peerA = PeerId.parse('11111111-1111-4111-8111-111111111111');
+  final recon = CRDTDocument(peerId: peerA);
+  final mapRecon = CRDTMapHandler<String>(recon, 'm');
+  expect(recon.importSnapshot(_snapshotWithHandlerState('m', legacyBlob)),
+      isTrue);
+  expect(mapRecon.value['k'], 'legacy'); // floor-tagged, still visible
+
+  // A real tagged write must beat the floor entry.
+  mapRecon.set('k', 'real');
+  expect(mapRecon.value['k'], 'real');
+
+  // Re-snapshot must NOT throw (this is the PeerId.empty() crash guard).
+  expect(() => recon.takeSnapshot(pruneHistory: false), returnsNormally);
+});
+```
+
+If a `_snapshotWithHandlerState` helper does not already exist in the test
+tree, build the legacy blob by taking a real snapshot of a value-only map from
+the PRE-change code is not possible (the code is already changed); instead
+construct the `Snapshot` object directly using its public constructor with a
+`{'m': legacyBlob}` handler-state map — inspect `lib/src/snapshot/…` for the
+exact constructor and mirror an existing `importSnapshot` test's construction.
 
 - [ ] **Step 8: Run the map acceptance + new tests**
 
 Run: `dart test test/map_fd_convergence_test.dart test/handler/map/tagged_state_test.dart test/handler/map/handler_test.dart test/handler/map/operation_tag_test.dart`
-Expected: the two `CRDTMapHandler` cases in `map_fd_convergence_test.dart` (set-vs-set, delete-vs-insert) PASS; all new tests PASS; existing `handler_test.dart` PASS. (The OR-map case in `map_fd_convergence_test.dart` still fails — fixed in Task 3.)
+Expected: the two `CRDTMapHandler` cases in `map_fd_convergence_test.dart` (set-vs-set, delete-vs-insert) PASS; all new tests PASS; `handler_test.dart` PASS **with the Step 5b assertion rewrites applied**. (The OR-map case in `map_fd_convergence_test.dart` still fails — fixed in Task 3.)
 
 - [ ] **Step 9: Commit**
 
 ```bash
-git add lib/src/handler/map/handler.dart test/handler/map/tagged_state_test.dart
+git add lib/src/handler/map/handler.dart \
+  test/handler/map/tagged_state_test.dart \
+  test/handler/map/handler_test.dart \
+  test/handler/nested_time_travel_test.dart
 git commit -m "feat(map): commutative tag-max state + faithful tagged snapshot (C2 plain map)"
 ```
 
@@ -666,9 +802,14 @@ git commit -m "feat(map): commutative tag-max state + faithful tagged snapshot (
 
 - [ ] **Step 1: Version the OR-map snapshot with the winning tag**
 
-Replace `getSnapshotState` to emit the `0x00`+version format with each live key's winning tag. Add a `_winningTagFor` helper mirroring `_state`'s max-tag selection:
+Replace `getSnapshotState` to emit the `0x00`+version format with each live key's winning tag. `state._state` **includes legacy `_snapshotOnly` keys** (which have no live tag), so the winning-tag helper must fall back to the floor tag for them — otherwise `best!.tag` null-crashes (empirically hit by the Sonnet review on a legacy re-snapshot). Add a reserved floor peer/tag to `CRDTORMapHandler` (same reserved UUID as the plain map):
 
 ```dart
+static final PeerId _floorPeer =
+    PeerId.parse('00000000-0000-4000-8000-000000000000');
+static final ORHandlerTag _floorTag =
+    ORHandlerTag(hlc: HybridLogicalClock.initialize(), peerId: _floorPeer);
+
 static const int _snapshotMarker = 0x00;
 static const int _snapshotVersion = 0x01;
 
@@ -681,7 +822,7 @@ Uint8List getSnapshotState() {
   final live = state._state; // Map<K,V> of live keys
   UVarint.write(live.length, out);
   for (final entry in live.entries) {
-    final tag = state._winningTagFor(entry.key);
+    final tag = state._winningTagFor(entry.key, _floorTag);
     final keyBytes = _keyCodec.encode(entry.key);
     UVarint.write(keyBytes.length, out);
     out.add(keyBytes);
@@ -696,20 +837,30 @@ Uint8List getSnapshotState() {
 }
 ```
 
-Add to `ORMapState`:
+Add to `ORMapState` — returns the floor tag when the key has no live tagged
+entry (a legacy `_snapshotOnly` key), so `getSnapshotState` never null-crashes
+and legacy keys re-serialize as floor-tagged (overridable by any real put, and
+`remove`-able since they now round-trip into `_live`/`_all`):
 
 ```dart
-/// The winning (max) tag among live entries for [key]. Assumes [key] is live.
-ORHandlerTag _winningTagFor(K key) {
+/// The winning (max) tag among live entries for [key], or the floor tag when
+/// [key] is present only via a legacy snapshot-only entry (no live tag).
+ORHandlerTag _winningTagFor(K key, ORHandlerTag floor) {
   ORMapEntry<V>? best;
   for (final e in _live[key] ?? const <Never>{}) {
     if (best == null || e.tag.compareTo(best.tag) > 0) {
       best = e;
     }
   }
-  return best!.tag;
+  return best?.tag ?? floor;
 }
 ```
+
+The `getSnapshotState` call becomes `state._winningTagFor(entry.key, _floorTag)`.
+A legacy floor-tagged key emitted this way is decoded by `_seedTaggedSnapshot`
+into `_live`/`_all` with the floor tag, so on the next round it is a normal (if
+always-losing) entry — no more `_snapshotOnly` special path after one snapshot
+cycle.
 
 - [ ] **Step 2: Seed tagged snapshot entries into `_live`/`_all` (not `_snapshotOnly`)**
 
@@ -786,7 +937,43 @@ test('remove() deletes a key loaded from a tagged snapshot', () {
 ```
 
 3. remove-vs-concurrent-put across a snapshot converges (build A: put+remove, snapshot; B: concurrent put with an unobserved tag; assert `recon == ground`).
-4. legacy tagless snapshot-only entry still overridable and removable (hand-build a legacy value-only blob, confirm a put overrides and a remove clears).
+4. **legacy tagless snapshot-only entry — overridable, removable, and re-snapshottable without crashing** (load-bearing for the `_winningTagFor` floor fallback; write in full):
+
+```dart
+test('legacy OR-map snapshot-only entry: override, remove, and re-snapshot', () {
+  // Hand-build a legacy value-only OR-map blob (NO 0x00 prefix): UVarint
+  // count=1, then keyLen+key, valLen+value (keyCodec/valueCodec = Json).
+  final out = BytesBuilder(copy: false);
+  UVarint.write(1, out);
+  final keyBytes = utf8.encode('"k"'); // JsonValueCodec<String> key
+  UVarint.write(keyBytes.length, out);
+  out.add(keyBytes);
+  final valBytes = utf8.encode('1'); // JsonValueCodec<int> value
+  UVarint.write(valBytes.length, out);
+  out.add(valBytes);
+  final legacyBlob = out.toBytes();
+
+  final peerA = PeerId.parse('11111111-1111-4111-8111-111111111111');
+  final doc = CRDTDocument(peerId: peerA);
+  final map = CRDTORMapHandler<String, int>(doc, 'm');
+  expect(doc.importSnapshot(_snapshotWithHandlerState('m', legacyBlob)), isTrue);
+  expect(map.value['k'], 1); // legacy snapshot-only entry visible
+
+  // Re-snapshot must NOT crash (this is the _winningTagFor null-crash guard).
+  expect(() => doc.takeSnapshot(pruneHistory: false), returnsNormally);
+
+  // A concrete put overrides the legacy entry.
+  map.put('k', 2);
+  expect(map.value['k'], 2);
+
+  // And remove clears it.
+  map.remove('k');
+  expect(map.value.containsKey('k'), isFalse);
+});
+```
+
+(Reuse the same `_snapshotWithHandlerState` construction as the plain-map legacy
+test in Task 2 Step 7.)
 
 - [ ] **Step 5: Run OR-map acceptance + new tests**
 
@@ -843,4 +1030,26 @@ git tag c2-hlc-guarded-map-snapshot
 - **Spec coverage:** Task 1 = embed tag (spec "Operation payload", N1 legacy op). Task 2 = tagged state + commutative apply (B2, arbitration rules), compound→current (B1 + delete+update fold), faithful snapshot + `0x00` discriminator (S3) + floor (S2) + legacy decode. Task 3 = OR-map tagged snapshot folded into `_live`/`_all` (S1) + remove reconciliation + observed-remove convergence (S4). Task 4 = verification, determinism, N2/floor limitations already documented in the spec. All spec sections mapped.
 - **Placeholder scan:** every code step has complete method bodies; test steps give at least one full example and enumerate the remaining cases by spec reference with the exact assertion shape.
 - **Type consistency:** `Handler<Map<String,_MapEntry<T>>>`, `incrementCachedState`/`updateCachedState`/`cachedState` all use that type; `value` returns `Map<String,T>` via `_project`. `_MapEntry<T>` fields (`value`,`hasValue`,`tag`,`deleted`,`isFloor`) are used identically in apply, snapshot encode/decode. `ORHandlerTag`/`PeerId`/`HybridLogicalClock` codec calls match the verified OR-map layout.
-- **Known risk to watch during execution:** `CRDTMapHandler._floorTag` referenced from the `part` file `operation.dart` as a raw-type static — if the analyzer rejects it, hoist to a top-level `final` in `handler.dart` (noted in Task 1 Step 3).
+- **Known risk to watch during execution:** `CRDTMapHandler._floorTag` referenced from the `part` file `operation.dart` as a raw-type static — the Sonnet review confirmed this resolves cleanly with no analyzer objection, so the top-level hoist fallback is unlikely to be needed.
+
+## Post-review revisions (Sonnet review, 2026-07-21)
+
+The Sonnet review **empirically applied Tasks 1-3 in a scratch worktree and ran
+the suite**: all 3 F-D acceptance cases pass, 15/15 determinism, existing OR-map
+suite green, and the `part`-file static + OR-map `remove()` reconciliation both
+check out. It found four defects, all folded in above (none touch the core
+commutative-tag-max design):
+
+1. **Blocking — floor tag serialization.** `PeerId.empty().toUint8List()` throws;
+   a floor entry could not be snapshotted. Floor peer changed to the reserved,
+   serializable UUID `00000000-0000-4000-8000-000000000000` in the Global
+   Constraints, Task 1 Step 1, and Task 3 Step 1.
+2. **Blocking — OR-map `_winningTagFor` null-crash** on legacy `_snapshotOnly`
+   keys. `_winningTagFor` now takes a floor fallback (Task 3 Step 1); OR-map
+   test 4 written in full to guard it (Task 3 Step 4).
+3. **Blocking — false "handler_test.dart passes unchanged" claim + compile
+   break.** Three assertions pinning the old semantics are rewritten (Task 2
+   Step 5b) and the `nested_time_travel_test.dart:16` type-arg compile break is
+   fixed (Task 2 Step 5c); both files added to Task 2's Modify list.
+4. **Should-fix — placeholder tests.** The two load-bearing legacy-round-trip
+   tests (map test 6, OR-map test 4) are now written out in full.

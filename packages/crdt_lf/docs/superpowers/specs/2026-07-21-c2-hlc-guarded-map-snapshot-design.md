@@ -118,9 +118,13 @@ incoming op with tag `T` against the stored entry `E`:
 - **Key absent:** create `E`. (This is the B2 fix: `update` on an absent key
   **creates a tagged entry** rather than being a silent no-op — the only
   snapshot-collapsible, convergent choice. Observable change: `map.update(k,v)`
-  on a never-present key now establishes `k=v`. No existing test asserts the old
-  no-op behavior — `test/handler/map/handler_test.dart:34` calls it with no
-  following assertion.)
+  on a never-present key now establishes `k=v`. Three existing assertions in
+  `test/handler/map/handler_test.dart` pin the *old* semantics (update-noop-on
+  -absent, and the `delete+update → delete` compound fold) and are
+  **deliberately rewritten** to the new behavior by this work — an intentional
+  semantic change, not a regression. An earlier draft wrongly claimed no test
+  asserted the old behavior; the plan's Sonnet review corrected that by running
+  the suite.)
 - **Key present (`E` exists):** the op wins **iff `_tagDominates(T, E)`**, where
   `_tagDominates` is: a **non-floor** `T` beats a floor `E`; else `T.compareTo(
   E.tag) > 0` (strict; equal tags lose — floors always lose, see below). On win:
@@ -193,10 +197,16 @@ Legacy-decoded entries (from a legacy snapshot or a tagless op) are marked
 `isFloor:true`. `_tagDominates` treats a floor entry as **strictly losing to any
 non-floor tag, including on ties** — so a legacy-baked value can never beat a
 real op. The concrete stored tag is
-`ORHandlerTag(HybridLogicalClock(l:0,c:0), PeerId.empty())` (`(0,0)` is the
-global-min HLC; `PeerId.empty()` = `''` sorts before every real UUID peer), but
-arbitration relies on the explicit `isFloor` flag, **not** the tag value alone,
-so a real op always wins even against a real op injected at `physicalTime:0`.
+`ORHandlerTag(HybridLogicalClock.initialize(), PeerId.parse('00000000-0000-4000-8000-000000000000'))`
+— a **reserved, serializable** UUID-shaped peer (valid v4 format, all-zero
+node), not `PeerId.empty()`. **`PeerId.empty()` must not be used**: its
+`toUint8List()` throws (`FormatException`, since the empty id has no 16 bytes),
+which would crash any snapshot that bakes a floor entry (empirically confirmed by
+the plan's Sonnet review). The reserved all-zero UUID serializes cleanly through
+`to/fromUint8List` and its string sorts before every generated peer. Arbitration
+relies on the explicit `isFloor` flag, **not** the tag value alone, so a real op
+always wins even against a real op injected at `physicalTime:0`. The floor
+detector is `tag.peerId == <reserved floor peer>`.
 
 **Known limitation — floor-vs-floor (documented, not fixed).** Two *floor*
 entries (both `(0,0)`+empty, both `isFloor`) tie under `_tagDominates`, so the
