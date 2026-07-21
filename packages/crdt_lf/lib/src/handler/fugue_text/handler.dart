@@ -161,24 +161,33 @@ class CRDTFugueTextHandler
   }
 
   /// Gets the length of the text
-  int get length => value.length;
+  int get length => cachedOrComputedState().nodes.length;
 
   @override
   FugueTextState createEmptyState() => FugueTextState.empty();
 
   @override
-  void applyToTree(FugueTree<String> tree, Operation operation) {
+  void applyToTree(
+    FugueTree<String> tree,
+    FugueTextState state,
+    Operation operation,
+  ) {
     if (operation is _FugueTextInsertOperation) {
+      final nodes = operation.items
+          .map((item) => FugueValueNode<String>(id: item.id, value: item.text))
+          .toList();
       tree.iterableInsertChain(
         leftOrigin: operation.leftOrigin,
         rightOrigin: operation.rightOrigin,
-        nodes: operation.items.map(
-          (item) => FugueValueNode<String>(id: item.id, value: item.text),
-        ),
+        nodes: nodes,
       );
+      if (nodes.isNotEmpty) {
+        state.noteInserted(nodes.first.id, nodes);
+      }
     } else if (operation is _FugueTextDeleteOperation) {
       for (final item in operation.items) {
         tree.delete(item.nodeID);
+        state.noteDeleted(item.nodeID);
       }
     } else if (operation is _FugueTextUpdateOperation) {
       for (final item in operation.items) {
@@ -186,6 +195,11 @@ class CRDTFugueTextHandler
           nodeID: item.nodeID,
           newID: item.newNodeID,
           newValue: item.text,
+        );
+        state.noteDeleted(item.nodeID);
+        state.noteInserted(
+          item.newNodeID,
+          [FugueValueNode(id: item.newNodeID, value: item.text)],
         );
       }
     }
@@ -241,5 +255,6 @@ class FugueTextState extends FugueState<String, String> {
     return FugueTextState(FugueTree<String>.empty());
   }
 
-  static String _join(FugueTree<String> tree) => tree.values().join();
+  static String _join(List<FugueValueNode<String>> nodes) =>
+      nodes.map((n) => n.value).join();
 }

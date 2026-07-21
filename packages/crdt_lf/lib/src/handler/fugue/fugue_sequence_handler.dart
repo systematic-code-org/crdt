@@ -17,25 +17,66 @@ class FugueState<T, V> {
   FugueState(this._tree, this._project);
 
   final FugueTree<T> _tree;
-  final V Function(FugueTree<T> tree) _project;
+  final V Function(List<FugueValueNode<T>> nodes) _project;
 
   List<FugueValueNode<T>>? _cachedNodes;
   V? _cachedValue;
 
-  /// The ordered value nodes, resolved lazily from the tree.
+  /// The ordered value nodes, resolved lazily from the tree on the first
+  /// read after construction or a cache miss, then kept in sync in place by
+  /// [noteInserted]/[noteDeleted] as operations are applied — never
+  /// recomputed from the tree again while the cache stays warm.
   List<FugueValueNode<T>> get _nodes => _cachedNodes ??= _tree.nodes();
 
   /// Public, read-only view of the current visible nodes (see [_nodes]).
   List<FugueValueNode<T>> get nodes => _nodes;
 
-  /// The public value, resolved lazily from the tree.
-  V get _value => _cachedValue ??= _project(_tree);
+  /// The public value, resolved lazily from the already-resolved node list
+  /// (not the tree directly — [_nodes] is the single source of truth for
+  /// the live sequence, so there is only one full-traversal path, not two).
+  V get _value => _cachedValue ??= _project(_nodes);
 
-  /// Discards the resolved projections after a tree mutation; they are
-  /// resolved again lazily on the next read.
-  void _markDirty() {
-    _cachedNodes = null;
+  /// Reports that [nodes] (a contiguous run in live order) were just
+  /// inserted into the tree, with [startId] the id of the run's first node.
+  ///
+  /// Patches the cached list in place at that node's live rank, read fresh
+  /// from the tree's index. A no-op when nothing is cached yet (the next
+  /// read will resolve the whole projection cold, from the tree, which
+  /// already reflects this insertion) — this only accelerates the warm
+  /// path, not the first read after a full recompute.
+  void noteInserted(FugueElementID startId, List<FugueValueNode<T>> nodes) {
+    final cached = _cachedNodes;
+    if (cached == null || nodes.isEmpty) {
+      return;
+    }
+    final index = _tree.liveIndexOf(startId);
+    if (index < 0) {
+      // Defensive: shouldn't happen for a node just inserted by this same
+      // operation. Fall back to a cold recompute on the next read rather
+      // than risk splicing at a wrong position.
+      _cachedNodes = null;
+      _cachedValue = null;
+      return;
+    }
+    cached.insertAll(index, nodes);
     _cachedValue = null;
+  }
+
+  /// Reports that the node with [id] was just deleted (tombstoned) in the
+  /// tree. Removes it from the cached list by id match — never by rank
+  /// arithmetic, which would be wrong the moment more than one item in a
+  /// batch operation is deleted/inserted (see Global Constraints). A no-op
+  /// when nothing is cached yet, same reasoning as [noteInserted].
+  void noteDeleted(FugueElementID id) {
+    final cached = _cachedNodes;
+    if (cached == null) {
+      return;
+    }
+    final index = cached.indexWhere((node) => node.id == id);
+    if (index != -1) {
+      cached.removeAt(index);
+      _cachedValue = null;
+    }
   }
 }
 
@@ -77,8 +118,12 @@ abstract class FugueSequenceHandler<T, V, S extends FugueState<T, V>>
   /// Creates an empty state (an empty tree with this handler's projection).
   S createEmptyState();
 
-  /// Applies a single decoded [operation] to [tree].
-  void applyToTree(FugueTree<T> tree, Operation operation);
+  /// Applies a single decoded [operation] to [tree], reporting each live-
+  /// sequence change to [state] via [FugueState.noteInserted]/[noteDeleted]
+  /// immediately after the tree mutation that produced it (see Global
+  /// Constraints in the plan this implements: never batch changes and
+  /// report them in a separate pass).
+  void applyToTree(FugueTree<T> tree, S state, Operation operation);
 
   /// The element ids produced by this peer in [operation] — insert ids and
   /// update new-node ids — used to seed the counter.
@@ -112,7 +157,7 @@ abstract class FugueSequenceHandler<T, V, S extends FugueState<T, V>>
     // Seed from the snapshot, then replay the history.
     state._tree.iterableInsert(0, _initialState());
     for (final operation in operations()) {
-      applyToTree(state._tree, operation);
+      applyToTree(state._tree, state, operation);
     }
 
     // The projections are resolved lazily on the first read.
@@ -121,10 +166,7 @@ abstract class FugueSequenceHandler<T, V, S extends FugueState<T, V>>
 
   @override
   void applyOperation(S state, Operation operation) {
-    // The tree is mutated in place; the projections are resolved lazily on
-    // the next read instead of after every operation.
-    applyToTree(state._tree, operation);
-    state._markDirty();
+    applyToTree(state._tree, state, operation);
   }
 
   /// The current value, computed from changes and snapshot.

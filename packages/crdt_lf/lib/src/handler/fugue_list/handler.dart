@@ -114,7 +114,7 @@ class CRDTFugueListHandler<T>
   }
 
   /// Gets the length of the list
-  int get length => value.length;
+  int get length => cachedOrComputedState().nodes.length;
 
   /// Gets the element at the specified index
   T operator [](int index) => value[index];
@@ -123,18 +123,27 @@ class CRDTFugueListHandler<T>
   FugueListState<T> createEmptyState() => FugueListState<T>.empty();
 
   @override
-  void applyToTree(FugueTree<T> tree, Operation operation) {
+  void applyToTree(
+    FugueTree<T> tree,
+    FugueListState<T> state,
+    Operation operation,
+  ) {
     if (operation is _FugueListInsertOperation<T>) {
+      final nodes = operation.items
+          .map((item) => FugueValueNode<T>(id: item.id, value: item.value))
+          .toList();
       tree.iterableInsertChain(
         leftOrigin: operation.leftOrigin,
         rightOrigin: operation.rightOrigin,
-        nodes: operation.items.map(
-          (item) => FugueValueNode<T>(id: item.id, value: item.value),
-        ),
+        nodes: nodes,
       );
+      if (nodes.isNotEmpty) {
+        state.noteInserted(nodes.first.id, nodes);
+      }
     } else if (operation is _FugueListDeleteOperation<T>) {
       for (final item in operation.items) {
         tree.delete(item.nodeID);
+        state.noteDeleted(item.nodeID);
       }
     } else if (operation is _FugueListUpdateOperation<T>) {
       for (final item in operation.items) {
@@ -142,6 +151,11 @@ class CRDTFugueListHandler<T>
           nodeID: item.nodeID,
           newID: item.newNodeID,
           newValue: item.value,
+        );
+        state.noteDeleted(item.nodeID);
+        state.noteInserted(
+          item.newNodeID,
+          [FugueValueNode(id: item.newNodeID, value: item.value)],
         );
       }
     }
@@ -191,5 +205,6 @@ class FugueListState<T> extends FugueState<T, List<T>> {
     return FugueListState(FugueTree<T>.empty());
   }
 
-  static List<T> _collect<T>(FugueTree<T> tree) => tree.values();
+  static List<T> _collect<T>(List<FugueValueNode<T>> nodes) =>
+      nodes.map((n) => n.value).toList();
 }
