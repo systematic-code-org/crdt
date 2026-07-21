@@ -13,9 +13,7 @@ void main() {
 
       final session = doc.toTimeTravel();
       final viewRoot =
-          session.getHandler<CRDTMapRefHandler, Map<String, HandlerRef>>(
-        (d) => CRDTMapRefHandler(d, 'root'),
-      );
+          session.getHandler((d) => CRDTMapRefHandler(d, 'root'));
 
       expect(session.length, 3);
       expect(viewRoot.resolved, {'title': 'AB'});

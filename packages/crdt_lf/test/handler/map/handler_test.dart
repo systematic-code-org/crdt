@@ -144,8 +144,8 @@ void main() {
       doc2.importChanges(doc1.exportChanges());
 
       expect(handler1.value, handler2.value);
-      expect(handler1.value.keys, containsAll(['a', 'b']));
-      expect(handler1.value.keys, isNot(containsAll(['c'])));
+      expect(handler1.value.keys, containsAll(['c']));
+      expect(handler1.value['c'], 'World!');
       expect(handler2.value['a'], 'Hi');
       expect(handler1.value['b'], 'Dart & Flutter!');
     });
@@ -304,7 +304,7 @@ void main() {
         expect(doc.exportChanges().length, before + 1);
       });
 
-      test('update + update on missing key stays absent', () {
+      test('update + update on missing key now creates it (tag-max write)', () {
         final doc = freshDoc();
         final handler = CRDTMapHandler<String>(doc, 'map1');
         doc.runInTransaction(() {
@@ -312,7 +312,7 @@ void main() {
             ..update('k', 'v1')
             ..update('k', 'v2');
         });
-        expect(handler.value, isEmpty);
+        expect(handler.value, {'k': 'v2'});
         expect(doc.exportChanges().length, 1);
       });
 
@@ -342,7 +342,7 @@ void main() {
         expect(doc.exportChanges().length, before + 1);
       });
 
-      test('delete + update on existing key -> absent', () {
+      test('delete + update on existing key now resurrects (update wins)', () {
         final doc = freshDoc();
         final handler = CRDTMapHandler<String>(doc, 'map1')..set('k', 'v0');
         final before = doc.exportChanges().length;
@@ -351,7 +351,7 @@ void main() {
             ..delete('k')
             ..update('k', 'v2');
         });
-        expect(handler.value, isEmpty);
+        expect(handler.value, {'k': 'v2'});
         expect(doc.exportChanges().length, before + 1);
       });
 

@@ -27,7 +27,7 @@ part 'operation.dart';
 /// map.update('key2', 'value2');
 /// print(map.value); // Prints {"key2": "value2"}
 /// ```
-class CRDTMapHandler<T> extends Handler<Map<String, T>> {
+class CRDTMapHandler<T> extends Handler<Map<String, _MapEntry<T>>> {
   /// Creates a new CRDTMap with the given document and ID
   ///
   /// [valueCodec] is an optional codec for encoding/decoding [T] values to bytes.
@@ -117,147 +117,119 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
   /// The returned map is the handler's internal state:
   /// treat it as read-only.
   Map<String, T> get value {
-    // Check if the cached state is still valid
-    if (cachedState != null) {
-      return cachedState!;
+    final state = cachedState ?? _computeState();
+    if (!identical(state, cachedState)) {
+      updateCachedState(state);
     }
-
-    // Compute the state from scratch
-    final state = _computeState();
-
-    // Cache the state
-    updateCachedState(state);
-
-    return state;
+    return _project(state);
   }
 
-  @override
-  Uint8List getSnapshotState() {
-    final out = BytesBuilder(copy: false);
-    final entries = value;
-    UVarint.write(entries.length, out);
-    for (final entry in entries.entries) {
-      final keyBytes = utf8.encode(entry.key);
-      UVarint.write(keyBytes.length, out);
-      out.add(keyBytes);
-
-      final valueBytes = _valueCodec.encode(entry.value);
-      UVarint.write(valueBytes.length, out);
-      out.add(valueBytes);
+  /// Projects the internal entry map to the public value map (live entries).
+  Map<String, T> _project(Map<String, _MapEntry<T>> state) {
+    final out = <String, T>{};
+    for (final e in state.entries) {
+      if (!e.value.deleted && e.value.hasValue) {
+        out[e.key] = e.value.value as T;
+      }
     }
-    return out.toBytes();
+    return out;
   }
 
   /// Gets the value associated with the given key
   T? operator [](String key) => value[key];
 
-  /// Computes the current state of the map from the document's changes
-  Map<String, T> _computeState() {
+  /// Computes the current state of the map from the document's changes.
+  Map<String, _MapEntry<T>> _computeState() {
     final state = _initialState();
-
-    // Get all changes from the document
     for (final operation in operations()) {
       _applyOperationToMap(state, operation);
     }
-
     return state;
   }
 
-  /// Applies a single operation to a map
-  void _applyOperationToMap(Map<String, T> state, Operation operation) {
+  /// Applies a single operation to the per-key entry map (tag-max arbitration).
+  void _applyOperationToMap(
+    Map<String, _MapEntry<T>> state,
+    Operation operation,
+  ) {
+    String key;
+    T? value;
+    var hasValue = false;
+    bool deleted;
+    ORHandlerTag tag;
+
     if (operation is _MapInsertOperation<T>) {
-      _mapInsert(state, key: operation.key, value: operation.value);
-    } else if (operation is _MapDeleteOperation<T>) {
-      _mapDelete(state, key: operation.key);
+      key = operation.key;
+      value = operation.value;
+      hasValue = true;
+      deleted = false;
+      tag = operation.tag;
     } else if (operation is _MapUpdateOperation<T>) {
-      _mapUpdate(state, key: operation.key, value: operation.value);
+      // update == tagged write (creates on absent; resurrects a dominated
+      // tombstone). See spec "Arbitration".
+      key = operation.key;
+      value = operation.value;
+      hasValue = true;
+      deleted = false;
+      tag = operation.tag;
+    } else if (operation is _MapDeleteOperation<T>) {
+      key = operation.key;
+      deleted = true;
+      tag = operation.tag;
+    } else {
+      return;
+    }
+
+    final incomingIsFloor = CRDTMapHandler._isFloorTag(tag);
+    final existing = state[key];
+    if (existing == null) {
+      state[key] = _MapEntry<T>(
+        value: value,
+        hasValue: hasValue,
+        tag: tag,
+        deleted: deleted,
+        isFloor: incomingIsFloor,
+      );
+      return;
+    }
+    if (_dominates(tag, incomingIsFloor, existing)) {
+      // Delete carries no value; a tombstone's value bytes fall to
+      // hasValue=false (we keep existing.value for re-read on resurrect).
+      existing
+        ..value = deleted ? existing.value : value
+        ..hasValue = deleted ? false : hasValue
+        ..tag = tag
+        ..deleted = deleted
+        ..isFloor = incomingIsFloor;
     }
   }
 
-  void _mapInsert(
-    Map<String, T> state, {
-    required String key,
-    required T value,
-  }) {
-    state[key] = value;
-  }
-
-  void _mapDelete(
-    Map<String, T> state, {
-    required String key,
-  }) {
-    state.remove(key);
-  }
-
-  void _mapUpdate(
-    Map<String, T> state, {
-    required String key,
-    required T value,
-  }) {
-    if (state.containsKey(key)) {
-      state.update(key, (_) => value);
+  /// True iff an incoming op with [tag] (floor-ness [incomingIsFloor]) should
+  /// overwrite the stored [entry]. Non-floor beats floor; floor never beats
+  /// non-floor; otherwise strict tag-max (equal tags → incoming loses).
+  bool _dominates(
+    ORHandlerTag tag,
+    bool incomingIsFloor,
+    _MapEntry<T> entry,
+  ) {
+    if (incomingIsFloor != entry.isFloor) {
+      return entry.isFloor; // incoming wins iff the stored entry is the floor
     }
+    return tag.compareTo(entry.tag) > 0;
   }
 
   @override
   Operation? compound(Operation accumulator, Operation current) {
     final accKey = _keyOf(accumulator);
     final curKey = _keyOf(current);
-    // Only writes to the same key can be collapsed.
     if (accKey == null || curKey == null || accKey != curKey) {
       return null;
     }
-
-    // The current op deletes the key: whatever came before, the key ends up
-    // absent, so a single delete is equivalent.
-    if (current is _MapDeleteOperation<T>) {
-      return _MapDeleteOperation<T>.fromHandler(
-        this,
-        key: accKey,
-        tag: current.tag,
-      );
-    }
-
-    // The current op is a `set` (insert): it unconditionally establishes the
-    // value regardless of what came before.
-    if (current is _MapInsertOperation<T>) {
-      return _MapInsertOperation<T>.fromHandler(
-        this,
-        key: accKey,
-        value: current.value,
-        tag: current.tag,
-      );
-    }
-
-    // The current op is an `update`.
-    final currentValue = (current as _MapUpdateOperation<T>).value;
-    // set + update: the set forces the key to exist, so the update always
-    // applies → equivalent to a single `set` with the updated value.
-    if (accumulator is _MapInsertOperation<T>) {
-      return _MapInsertOperation<T>.fromHandler(
-        this,
-        key: accKey,
-        value: currentValue,
-        tag: current.tag,
-      );
-    }
-    // delete + update: the delete removes the key, so the update is a no-op →
-    // equivalent to a single delete.
-    if (accumulator is _MapDeleteOperation<T>) {
-      return _MapDeleteOperation<T>.fromHandler(
-        this,
-        key: accKey,
-        tag: current.tag,
-      );
-    }
-    // update + update: the last write wins, but only if the key already exists
-    // → keep it an `update`.
-    return _MapUpdateOperation<T>.fromHandler(
-      this,
-      key: accKey,
-      value: currentValue,
-      tag: current.tag,
-    );
+    // Under commutative tag-max, the net effect of a same-key run is its
+    // highest-tag op — always `current` (the local clock is monotonic across
+    // the transaction). Returning it keeps the warm-cache tag, the history
+    // tag, and the snapshot tag identical.
+    return current;
   }
 
   /// Returns the key targeted by [operation] if it is one of this handler's
@@ -276,9 +248,9 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
   }
 
   @override
-  Map<String, T>? incrementCachedState({
+  Map<String, _MapEntry<T>>? incrementCachedState({
     required Operation operation,
-    required Map<String, T> state,
+    required Map<String, _MapEntry<T>> state,
   }) {
     // Mutate the cached state in place instead of copying it on
     // every operation.
@@ -291,17 +263,101 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
     }
   }
 
-  /// Gets the initial state of the map
-  Map<String, T> _initialState() {
-    final snapshot = lastSnapshot();
-    if (snapshot == null) {
-      return <String, T>{};
-    }
+  static const int _snapshotMarker = 0x00;
+  static const int _snapshotVersion = 0x01;
 
+  @override
+  Uint8List getSnapshotState() {
+    final state = cachedState ?? _computeState();
+    final out = BytesBuilder(copy: false)
+      ..addByte(_snapshotMarker)
+      ..addByte(_snapshotVersion);
+    UVarint.write(state.length, out);
+    for (final entry in state.entries) {
+      final keyBytes = utf8.encode(entry.key);
+      UVarint.write(keyBytes.length, out);
+      out
+        ..add(keyBytes)
+        ..add(entry.value.tag.peerId.toUint8List())
+        ..add(entry.value.tag.hlc.toUint8List())
+        ..addByte(entry.value.deleted ? 1 : 0)
+        ..addByte(entry.value.hasValue ? 1 : 0);
+      if (entry.value.hasValue) {
+        final valBytes = _valueCodec.encode(entry.value.value as T);
+        UVarint.write(valBytes.length, out);
+        out.add(valBytes);
+      }
+    }
+    return out.toBytes();
+  }
+
+  /// Decodes the initial state from the last snapshot (faithful, versioned).
+  Map<String, _MapEntry<T>> _initialState() {
+    final snapshot = lastSnapshot();
+    if (snapshot == null || snapshot.isEmpty) {
+      return <String, _MapEntry<T>>{};
+    }
+    // New format: 0x00 marker + version + payload (length >= 2).
+    if (snapshot[0] == _snapshotMarker && snapshot.length >= 2) {
+      return _decodeTaggedSnapshot(snapshot);
+    }
+    // Legacy empty map is exactly [0x00]; handled by the isEmpty/length checks
+    // above (length 1 with 0x00 falls here → count 0 → empty).
+    return _decodeLegacySnapshot(snapshot);
+  }
+
+  Map<String, _MapEntry<T>> _decodeTaggedSnapshot(Uint8List snapshot) {
+    var offset = 2; // skip marker + version
+    final countRec = UVarint.read(snapshot, offset: offset);
+    offset = countRec.nextOffset;
+    final state = <String, _MapEntry<T>>{};
+    for (var i = 0; i < countRec.value; i += 1) {
+      final keyLenRec = UVarint.read(snapshot, offset: offset);
+      offset = keyLenRec.nextOffset;
+      final keyEnd = offset + keyLenRec.value;
+      final key = utf8.decode(Uint8List.sublistView(snapshot, offset, keyEnd));
+      offset = keyEnd;
+
+      final peerId = PeerId.fromUint8List(snapshot, offset: offset);
+      final hlc = HybridLogicalClock.fromUint8List(
+        snapshot,
+        offset: offset + 16,
+      );
+      offset += 24;
+      final tag = ORHandlerTag(peerId: peerId, hlc: hlc);
+
+      final deleted = snapshot[offset] != 0;
+      offset += 1;
+      final hasValue = snapshot[offset] != 0;
+      offset += 1;
+
+      T? value;
+      if (hasValue) {
+        final valLenRec = UVarint.read(snapshot, offset: offset);
+        offset = valLenRec.nextOffset;
+        final valEnd = offset + valLenRec.value;
+        value = _valueCodec.decode(
+          Uint8List.sublistView(snapshot, offset, valEnd),
+        );
+        offset = valEnd;
+      }
+
+      state[key] = _MapEntry<T>(
+        value: value,
+        hasValue: hasValue,
+        tag: tag,
+        deleted: deleted,
+        isFloor: CRDTMapHandler._isFloorTag(tag),
+      );
+    }
+    return state;
+  }
+
+  Map<String, _MapEntry<T>> _decodeLegacySnapshot(Uint8List snapshot) {
     var offset = 0;
     final countRec = UVarint.read(snapshot, offset: offset);
     offset = countRec.nextOffset;
-    final state = <String, T>{};
+    final state = <String, _MapEntry<T>>{};
     for (var i = 0; i < countRec.value; i += 1) {
       final keyLenRec = UVarint.read(snapshot, offset: offset);
       offset = keyLenRec.nextOffset;
@@ -312,10 +368,18 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
       final valLenRec = UVarint.read(snapshot, offset: offset);
       offset = valLenRec.nextOffset;
       final valEnd = offset + valLenRec.value;
-      state[key] = _valueCodec.decode(
+      final value = _valueCodec.decode(
         Uint8List.sublistView(snapshot, offset, valEnd),
       );
       offset = valEnd;
+
+      state[key] = _MapEntry<T>(
+        value: value,
+        hasValue: true,
+        tag: CRDTMapHandler._floorTag,
+        deleted: false,
+        isFloor: true,
+      );
     }
     return state;
   }
@@ -325,4 +389,23 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
   String toString() {
     return 'CRDTMapHandler($_id, $value)';
   }
+}
+
+/// Internal per-key entry: the last-writer value plus the causal tag that
+/// won the key and whether that winner was a delete (tombstone). [isFloor]
+/// marks a legacy/tagless origin that strictly loses arbitration.
+class _MapEntry<T> {
+  _MapEntry({
+    required this.value,
+    required this.hasValue,
+    required this.tag,
+    required this.deleted,
+    required this.isFloor,
+  });
+
+  T? value;
+  bool hasValue;
+  ORHandlerTag tag;
+  bool deleted;
+  bool isFloor;
 }
