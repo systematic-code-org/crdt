@@ -306,6 +306,44 @@ void main() {
       }
     });
 
+    test('liveIndexOf returns the live rank of a node, or -1 if unknown', () {
+      final tree = FugueTree<dynamic>.empty();
+      final peerId = PeerId.parse('4e91a152-582f-4f46-8944-c2c2e8b217ff');
+
+      var left = FugueElementID.nullID();
+      final ids = <FugueElementID>[];
+      for (var i = 1; i <= 5; i++) {
+        final id = FugueElementID(peerId, i);
+        tree.insert(
+          newID: id,
+          value: 'v$i',
+          leftOrigin: left,
+          rightOrigin: FugueElementID.nullID(),
+        );
+        ids.add(id);
+        left = id;
+      }
+
+      // liveIndexOf must agree with findNodeAtPosition (its inverse) for
+      // every live node.
+      for (var i = 0; i < ids.length; i++) {
+        expect(tree.liveIndexOf(ids[i]), i);
+        expect(tree.findNodeAtPosition(i), ids[i]);
+      }
+
+      // Unknown id.
+      expect(tree.liveIndexOf(FugueElementID(peerId, 999)), -1);
+
+      // A tombstoned node keeps the rank it would have if still live (the
+      // count of live nodes before it), not -1 -- only an unknown id is -1.
+      tree.delete(ids[2]);
+      expect(tree.liveIndexOf(ids[2]), 2);
+
+      // Ranks of the nodes after the deleted one shift down by one.
+      expect(tree.liveIndexOf(ids[3]), 2);
+      expect(tree.liveIndexOf(ids[4]), 3);
+    });
+
     test('findNextNode: last node has no successor (fast path)', () {
       final tree = FugueTree<dynamic>.empty();
       final peerId = PeerId.parse('4e91a152-582f-4f46-8944-c2c2e8b217ff');

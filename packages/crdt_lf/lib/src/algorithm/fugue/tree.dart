@@ -440,6 +440,15 @@ class FugueTree<T> {
     return triple.node.isDeleted ? rank : rank + 1;
   }
 
+  /// The number of live nodes strictly before [nodeID], or `-1` if [nodeID]
+  /// is unknown to the tree. For a live node this is its own rank (the
+  /// inverse of [findNodeAtPosition]); for a tombstone it's the rank it
+  /// would have if it were still live (matching [liveIndexAfter]'s use of
+  /// the same underlying query for caret-anchoring to a deleted node).
+  ///
+  /// Backed by [_index]: `O(√n)`.
+  int liveIndexOf(FugueElementID nodeID) => _index.liveRankOf(nodeID);
+
   /// Finds the next node after [nodeID] in the traversal
   FugueElementID findNextNode(FugueElementID nodeID) {
     if (!_nodes.containsKey(nodeID)) {
