@@ -39,6 +39,13 @@ class CRDTFugueTextHandler
   late final OperationFactory operationFactory =
       _FugueTextOperationFactory(this).fromBytes;
 
+  /// Returns the current visible nodes with their stable Fugue element IDs.
+  ///
+  /// Index [i] corresponds to visible character [i] in [value]. Use
+  /// [FugueValueNode.id] as a durable anchor that survives concurrent inserts
+  /// and deletes elsewhere in the document.
+  List<FugueValueNode<String>> get nodes => cachedOrComputedState().nodes;
+
   /// Inserts [text] at position [index]
   void insert(int index, String text) {
     if (text.isEmpty) {

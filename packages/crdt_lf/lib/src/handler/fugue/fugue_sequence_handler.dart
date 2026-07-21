@@ -25,6 +25,9 @@ class FugueState<T, V> {
   /// The ordered value nodes, resolved lazily from the tree.
   List<FugueValueNode<T>> get _nodes => _cachedNodes ??= _tree.nodes();
 
+  /// Public, read-only view of the current visible nodes (see [_nodes]).
+  List<FugueValueNode<T>> get nodes => _nodes;
+
   /// The public value, resolved lazily from the tree.
   V get _value => _cachedValue ??= _project(_tree);
 
