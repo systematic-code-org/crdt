@@ -18,40 +18,51 @@ class FugueTextHandlerOperationsBenchmark
   String getHandlerValue(CRDTFugueTextHandler handler) => handler.value;
 
   @override
-  List<VoidCallback> generateOperations(
-    CRDTFugueTextHandler handler,
+  List<HandlerOperation<CRDTFugueTextHandler>> generateOperations(
     int count,
   ) {
     final random = Random(42);
-    final operations = <VoidCallback>[];
+    final operations = <HandlerOperation<CRDTFugueTextHandler>>[];
     const sampleTexts = ['Hello ', 'World! ', 'CRDT ', 'Fugue ', 'Text '];
     final types = ['insert', 'update', 'delete'];
 
+    // A fresh handler is created for each benchmark run(), and every run
+    // replays this same operation list from empty, so the simulated length
+    // below tracks what the real handler's length will be at that point in
+    // the sequence without needing a handler instance at generation time.
+    var simulatedLength = 0;
+
     for (var i = 0; i < count; i++) {
       final type = types[random.nextInt(types.length)];
-      final len = handler.length;
+      final len = simulatedLength;
       switch (type) {
         case 'insert':
           final idx = len == 0 ? 0 : random.nextInt(len);
-          operations.add(
-            () => handler.insert(idx, sampleTexts[random.nextInt(5)]),
-          );
+          final text = sampleTexts[random.nextInt(5)];
+          simulatedLength += text.length;
+          operations.add((handler) => handler.insert(idx, text));
           break;
         case 'update':
           if (len > 0) {
             final idx = random.nextInt(len);
-            operations.add(() => handler.update(idx, 'Z'));
+            operations.add((handler) => handler.update(idx, 'Z'));
           } else {
-            operations.add(() => handler.insert(0, sampleTexts[0]));
+            simulatedLength += sampleTexts[0].length;
+            operations.add((handler) => handler.insert(0, sampleTexts[0]));
           }
           break;
         case 'delete':
           if (len > 0) {
             final idx = random.nextInt(len);
-            final count = min(5, len - idx);
-            operations.add(() => handler.delete(idx, count > 0 ? count : 1));
+            final deleteCount = min(5, len - idx);
+            final actualCount = deleteCount > 0 ? deleteCount : 1;
+            simulatedLength -= actualCount;
+            operations.add(
+              (handler) => handler.delete(idx, actualCount),
+            );
           } else {
-            operations.add(() => handler.insert(0, sampleTexts[0]));
+            simulatedLength += sampleTexts[0].length;
+            operations.add((handler) => handler.insert(0, sampleTexts[0]));
           }
           break;
       }
