@@ -42,7 +42,7 @@ void main() {
   group('FugueTree.allNodeIds', () {
     test('includes tombstoned nodes after deletion', () {
       final tree = FugueTree<String>.empty();
-      final pa = PeerId.parse('11111111-1111-1111-1111-111111111111');
+      final pa = PeerId.parse('00000000-0000-4000-8000-000000000001');
       final a = FugueElementID(pa, 0);
       final b = FugueElementID(pa, 1);
       tree.insert(
@@ -70,7 +70,7 @@ void main() {
 }
 ```
 
-`FugueTree`, `FugueElementID`, and `PeerId` are all exported from `package:crdt_lf/crdt_lf.dart` (verified during planning). `FugueElementID(PeerId, int)` is the positional constructor; `replicaID` is a `PeerId` (`Comparable`), built with `PeerId.parse(uuid)`.
+`FugueTree`, `FugueElementID`, and `PeerId` are all exported from `package:crdt_lf/crdt_lf.dart` (verified during planning). `FugueElementID(PeerId, int)` is the positional constructor; `replicaID` is a `PeerId` (`Comparable`), built with `PeerId.parse(uuid)`. **`PeerId.parse` enforces the RFC-4122 v4 format** (version nibble `4`, variant nibble `[89ab]`) — use only valid v4 UUIDs like `00000000-0000-4000-8000-00000000000N`, never arbitrary hex, or `parse` throws.
 
 - [ ] **Step 2: Run it to verify it fails**
 
@@ -109,6 +109,7 @@ The core correctness task. Ports the fork's tree navigation (edits 2–5) and re
 **Files:**
 - Modify: `lib/src/algorithm/fugue/tree.dart` — `insert` (~194), `findNextNode` step 1 (~461), `_addNodeToTree` (~296), `_indexInsert` (~324), `_indexPredecessorFor` (~344); add helpers `_insertSiblingInOrder`, `_leftmostDescendant`, `_isDescendant`.
 - Test: `test/algorithm/fugue/index_consistency_test.dart` (create)
+- Modify (required): `test/handler/fugue_text/handler_test.dart` — relax a stale contiguity assertion the fork also relaxed (Step 6b below). Not a regression: diff-reuse contiguity was never a Fugue guarantee.
 - Green target (existing, currently red): `test/reference_conformance_test.dart`, `test/reference_differential_test.dart`, `test/pathb_commutativity_test.dart`.
 
 **Interfaces:**
@@ -140,10 +141,10 @@ List<FugueElementID> indexLiveOrder(FugueTree<String> tree) {
 List<FugueElementID> treeLiveOrder(FugueTree<String> tree) =>
     tree.nodes().map((n) => n.id).toList();
 
-// UUIDs chosen so lexicographic PeerId order is p1 < p2 < p3.
-final p1 = PeerId.parse('11111111-1111-1111-1111-111111111111');
-final p2 = PeerId.parse('22222222-2222-2222-2222-222222222222');
-final p3 = PeerId.parse('33333333-3333-3333-3333-333333333333');
+// Valid v4 UUIDs chosen so lexicographic PeerId order is p1 < p2 < p3.
+final p1 = PeerId.parse('00000000-0000-4000-8000-000000000001');
+final p2 = PeerId.parse('00000000-0000-4000-8000-000000000002');
+final p3 = PeerId.parse('00000000-0000-4000-8000-000000000003');
 
 void main() {
   group('√n index stays consistent with the tree under sorted insertion', () {
@@ -456,16 +457,46 @@ Run the differential suite (larger, may be slow):
 Run: `dart test test/reference_differential_test.dart`
 Expected: PASS for all 300 seeds. If a small number fail, capture the seed and the expected-vs-actual string; a failure here most likely indicates a residual `_indexPredecessorFor` case or a `findNextNode` climb mismatch — debug against the specific seed, do not edit the oracle.
 
+- [ ] **Step 6b: Relax the stale diff-contiguity assertion in `handler_test.dart` (required)**
+
+The commutative fix makes sibling order deterministic, which exposes a test in `test/handler/fugue_text/handler_test.dart` ("complex scenario with 3 peers using concurrent change operations") that asserted concurrent `change()` edits stay *contiguous substrings*. That was never a Fugue guarantee — `change()` uses Myers diff, whose concurrent edits reuse shared characters and may interleave while still converging; the old assertion passed only incidentally under the pre-fix application-order ruling. The fork relaxed it in `f26ddc4` to assert per-character survival. Convergence itself is still asserted (the `expect(text1.value, equals(text2.value))` lines just above). Replace lines ~614–618:
+
+```dart
+        // All modifications should be present
+        final finalValue = text1.value;
+        expect(finalValue, contains('Greetings'));
+        expect(finalValue, contains('Wow!'));
+        expect(finalValue, contains('Completely New Text'));
+```
+
+with:
+
+```dart
+        // Fugue guarantees convergence (asserted above), NOT that a diff-based
+        // change() replacement stays contiguous: concurrent Myers-diff edits
+        // reuse shared characters, so their fragments may interleave while
+        // still converging. Assert every edit's distinctive characters survive
+        // the merge, rather than requiring the phrases to remain contiguous
+        // substrings (which the old assertion did — passing only incidentally
+        // under the pre-fix application-order ruling).
+        final finalValue = text1.value;
+        for (final ch in ['G', 'r', 'e', 't', 'i', 'n', 'g', 's', 'W', 'o',
+            'w', '!', 'C', 'p', 'l', 'y', 'x']) {
+          expect(finalValue, contains(ch),
+              reason: 'edit character "$ch" survived the merge');
+        }
+```
+
 - [ ] **Step 7: Guard against the index-corruption regression directly**
 
 Run the full fugue tree + handler unit tests to confirm no navigation regression:
 Run: `dart test test/algorithm/fugue/ test/handler/fugue_text/`
-Expected: PASS (tier2 snapshot tests remain red until Task 3 — note them, they are expected).
+Expected: PASS, including the 3-peer concurrent-`change()` test now that Step 6b relaxed its stale assertion. (tier2 snapshot tests remain red until Task 3 — note them, they are expected.) If any *other* handler test fails, that is a real regression — investigate.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add lib/src/algorithm/fugue/tree.dart test/algorithm/fugue/index_consistency_test.dart
+git add lib/src/algorithm/fugue/tree.dart test/algorithm/fugue/index_consistency_test.dart test/handler/fugue_text/handler_test.dart
 git commit -m "feat(fugue): commutative sender-only sibling ordering + reconcile sqrt index
 
 Ports the fork's non-interleaving tree navigation (ancestry-based insert,
@@ -516,9 +547,10 @@ In `lib/src/handler/fugue_text/handler.dart`, ensure `import 'dart:convert';` is
   @override
   Uint8List getSnapshotState() {
     // Faithful snapshot: serialize the WHOLE tree (tombstones + parent/side
-    // topology), not just the live nodes. T=String is JSON-safe.
+    // topology), not just the live nodes. T=String is JSON-safe. `utf8.encode`
+    // already returns a Uint8List, so no re-wrap is needed.
     final tree = cachedOrComputedState().tree;
-    return Uint8List.fromList(utf8.encode(jsonEncode(tree.toJson())));
+    return utf8.encode(jsonEncode(tree.toJson()));
   }
 
   @override
@@ -631,3 +663,11 @@ git tag c1-commutative-ordering
 - **Spec coverage:** Half 1 edits 1–5 → Task 1 (`allNodeIds`) + Task 2 (edits 2–5 + Approach A predecessor incl. `i==0` left split). Half 2 (text-scoped snapshot, `FugueState.tree` getter, counter from `allNodeIds`) → Task 3. New invariant test with the mandated non-root front-left case → Task 2 Step 1. Perf/mergeability/sibling-package checks → Task 4. All spec sections mapped.
 - **Type consistency:** `_insertSiblingInOrder` returns `int` and is consumed by `_addNodeToTree` → `_indexInsert(node, siblingIndex)` → `_indexPredecessorFor(node, siblingIndex)`; `allNodeIds` (Task 1) consumed by Task 3's `knownElementIds`; `FugueState.tree` (Task 3 Step 2) consumed by Task 3 Step 3's `getSnapshotState`; `FugueTextState(tree)` positional constructor and `applyToTree(tree, state, op)` signatures match the current code read during planning.
 - **Placeholder scan:** none — every code step is complete. API forms used in test code (`FugueElementID(PeerId, int)`, `PeerId.parse`, `FugueTree`/`FugueElementID`/`PeerId` all exported from `crdt_lf.dart`) were verified against the codebase during planning.
+
+## Post-review revisions (Sonnet review, 2026-07-21)
+
+The reviewer applied Task 2's crux fix to a scratch tree and empirically confirmed all 300 differential seeds, conformance, and pathb pass, and the index invariant holds. Three findings fixed:
+
+1. **(Blocking)** Test UUIDs were not valid RFC-4122 v4, so `PeerId.parse` would throw before any test ran. Replaced with valid v4 UUIDs (`00000000-0000-4000-8000-00000000000N`) in both new test files; added a note to Task 1.
+2. **(Blocking)** The crux fix makes the 3-peer concurrent-`change()` test in `handler_test.dart` fail (~4/5 runs) because it asserted diff contiguity — never a Fugue guarantee, and relaxed by the fork in `f26ddc4`. Added Task 2 Step 6b (exact assertion relaxation), added the file to Task 2's list and commit, and corrected Step 7's expected outcome so it is not misread as a regression.
+3. **(Nit)** Removed the redundant `Uint8List.fromList(...)` wrap in Task 3's `getSnapshotState` — `utf8.encode` already returns `Uint8List`.
