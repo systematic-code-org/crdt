@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crdt_lf/crdt_lf.dart';
+import 'package:hlc_dart/hlc_dart.dart';
 
 part 'operation.dart';
 
@@ -38,6 +39,31 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
     super.handlerType,
   }) : _valueCodec = valueCodec ?? JsonValueCodec<T>();
 
+  /// Reserved, serializable floor peer for legacy (tagless) entries/ops. A
+  /// valid v4 UUID with an all-zero node, so `toUint8List()` works (unlike
+  /// `PeerId.empty()`, which throws) and its string sorts before every
+  /// generated peer.
+  static final PeerId _floorPeer =
+      PeerId.parse('00000000-0000-4000-8000-000000000000');
+
+  /// Floor tag: strictly loses to any real tag. `(0,0)` is the global-minimum
+  /// HLC. Detected via [_isFloorTag]; arbitration uses the explicit `isFloor`
+  /// flag, never this value directly.
+  static final ORHandlerTag _floorTag = ORHandlerTag(
+    hlc: HybridLogicalClock.initialize(),
+    peerId: _floorPeer,
+  );
+
+  /// True iff [tag] is a floor tag (legacy / tagless origin).
+  static bool _isFloorTag(ORHandlerTag tag) => tag.peerId == _floorPeer;
+
+  /// Produces a fresh causal tag for a local mutation, mirroring
+  /// `CRDTORMapHandler._tag()`.
+  ORHandlerTag _tag() {
+    doc.prepareMutation();
+    return ORHandlerTag(peerId: doc.peerId, hlc: doc.hlc);
+  }
+
   /// The ID of this map in the document
   final String _id;
 
@@ -60,6 +86,7 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
       this,
       key: key,
       value: value,
+      tag: _tag(),
     );
     doc.registerOperation(operation);
   }
@@ -69,6 +96,7 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
     final operation = _MapDeleteOperation<T>.fromHandler(
       this,
       key: key,
+      tag: _tag(),
     );
     doc.registerOperation(operation);
   }
@@ -79,6 +107,7 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
       this,
       key: key,
       value: value,
+      tag: _tag(),
     );
     doc.registerOperation(operation);
   }
@@ -182,7 +211,11 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
     // The current op deletes the key: whatever came before, the key ends up
     // absent, so a single delete is equivalent.
     if (current is _MapDeleteOperation<T>) {
-      return _MapDeleteOperation<T>.fromHandler(this, key: accKey);
+      return _MapDeleteOperation<T>.fromHandler(
+        this,
+        key: accKey,
+        tag: current.tag,
+      );
     }
 
     // The current op is a `set` (insert): it unconditionally establishes the
@@ -192,6 +225,7 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
         this,
         key: accKey,
         value: current.value,
+        tag: current.tag,
       );
     }
 
@@ -204,12 +238,17 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
         this,
         key: accKey,
         value: currentValue,
+        tag: current.tag,
       );
     }
     // delete + update: the delete removes the key, so the update is a no-op →
     // equivalent to a single delete.
     if (accumulator is _MapDeleteOperation<T>) {
-      return _MapDeleteOperation<T>.fromHandler(this, key: accKey);
+      return _MapDeleteOperation<T>.fromHandler(
+        this,
+        key: accKey,
+        tag: current.tag,
+      );
     }
     // update + update: the last write wins, but only if the key already exists
     // → keep it an `update`.
@@ -217,6 +256,7 @@ class CRDTMapHandler<T> extends Handler<Map<String, T>> {
       this,
       key: accKey,
       value: currentValue,
+      tag: current.tag,
     );
   }
 

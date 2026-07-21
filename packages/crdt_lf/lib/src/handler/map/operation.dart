@@ -31,6 +31,7 @@ class _MapInsertOperation<T> extends Operation {
   const _MapInsertOperation({
     required this.key,
     required this.value,
+    required this.tag,
     required this.valueCodec,
     required super.id,
     required super.type,
@@ -40,12 +41,14 @@ class _MapInsertOperation<T> extends Operation {
     CRDTMapHandler<T> handler, {
     required String key,
     required T value,
+    required ORHandlerTag tag,
   }) {
     return _MapInsertOperation<T>(
       id: handler.id,
       type: handler.insertType,
       key: key,
       value: value,
+      tag: tag,
       valueCodec: handler._valueCodec,
     );
   }
@@ -56,9 +59,8 @@ class _MapInsertOperation<T> extends Operation {
   ) {
     var offset = 0;
     final keyLenRec = UVarint.read(body, offset: offset);
-    final keyLen = keyLenRec.value;
     offset = keyLenRec.nextOffset;
-    final keyEnd = offset + keyLen;
+    final keyEnd = offset + keyLenRec.value;
     if (keyEnd > body.length) {
       throw const FormatException('Truncated map insert key');
     }
@@ -66,26 +68,30 @@ class _MapInsertOperation<T> extends Operation {
     offset = keyEnd;
 
     final valLenRec = UVarint.read(body, offset: offset);
-    final valLen = valLenRec.value;
     offset = valLenRec.nextOffset;
-    final valEnd = offset + valLen;
+    final valEnd = offset + valLenRec.value;
     if (valEnd > body.length) {
       throw const FormatException('Truncated map insert value');
     }
-    final valueBytes = Uint8List.sublistView(body, offset, valEnd);
-    final value = handler._valueCodec.decode(valueBytes);
+    final value =
+        handler._valueCodec.decode(Uint8List.sublistView(body, offset, valEnd));
+    offset = valEnd;
+
+    final tag = _readTagOrFloor(body, offset);
 
     return _MapInsertOperation<T>(
       id: handler.id,
       type: handler.insertType,
       key: key,
       value: value,
+      tag: tag,
       valueCodec: handler._valueCodec,
     );
   }
 
   final String key;
   final T value;
+  final ORHandlerTag tag;
   final ValueCodec<T> valueCodec;
 
   @override
@@ -94,11 +100,12 @@ class _MapInsertOperation<T> extends Operation {
     final keyBytes = utf8.encode(key);
     UVarint.write(keyBytes.length, out);
     out.add(keyBytes);
-
     final valBytes = valueCodec.encode(value);
     UVarint.write(valBytes.length, out);
-    out.add(valBytes);
-
+    out
+      ..add(valBytes)
+      ..add(tag.peerId.toUint8List())
+      ..add(tag.hlc.toUint8List());
     return out.toBytes();
   }
 
@@ -107,12 +114,14 @@ class _MapInsertOperation<T> extends Operation {
         ...super.toPayload(),
         'key': key,
         'value': value,
+        'tag': tag.toString(),
       };
 }
 
 class _MapDeleteOperation<T> extends Operation {
   const _MapDeleteOperation({
     required this.key,
+    required this.tag,
     required super.id,
     required super.type,
   });
@@ -120,11 +129,13 @@ class _MapDeleteOperation<T> extends Operation {
   factory _MapDeleteOperation.fromHandler(
     CRDTMapHandler<T> handler, {
     required String key,
+    required ORHandlerTag tag,
   }) {
     return _MapDeleteOperation<T>(
       id: handler.id,
       type: handler.deleteType,
       key: key,
+      tag: tag,
     );
   }
 
@@ -134,24 +145,33 @@ class _MapDeleteOperation<T> extends Operation {
   ) {
     var offset = 0;
     final keyLenRec = UVarint.read(body, offset: offset);
-    final keyLen = keyLenRec.value;
     offset = keyLenRec.nextOffset;
-    final keyEnd = offset + keyLen;
+    final keyEnd = offset + keyLenRec.value;
     if (keyEnd > body.length) {
       throw const FormatException('Truncated map delete key');
     }
     final key = utf8.decode(Uint8List.sublistView(body, offset, keyEnd));
-    return _MapDeleteOperation<T>.fromHandler(handler, key: key);
+    final tag = _readTagOrFloor(body, keyEnd);
+    return _MapDeleteOperation<T>(
+      id: handler.id,
+      type: handler.deleteType,
+      key: key,
+      tag: tag,
+    );
   }
 
   final String key;
+  final ORHandlerTag tag;
 
   @override
   Uint8List toBodyBytes() {
     final out = BytesBuilder(copy: false);
     final keyBytes = utf8.encode(key);
     UVarint.write(keyBytes.length, out);
-    out.add(keyBytes);
+    out
+      ..add(keyBytes)
+      ..add(tag.peerId.toUint8List())
+      ..add(tag.hlc.toUint8List());
     return out.toBytes();
   }
 
@@ -159,6 +179,7 @@ class _MapDeleteOperation<T> extends Operation {
   Map<String, dynamic> toPayload() => {
         ...super.toPayload(),
         'key': key,
+        'tag': tag.toString(),
       };
 }
 
@@ -166,6 +187,7 @@ class _MapUpdateOperation<T> extends Operation {
   const _MapUpdateOperation({
     required this.key,
     required this.value,
+    required this.tag,
     required this.valueCodec,
     required super.id,
     required super.type,
@@ -175,12 +197,14 @@ class _MapUpdateOperation<T> extends Operation {
     CRDTMapHandler<T> handler, {
     required String key,
     required T value,
+    required ORHandlerTag tag,
   }) {
-    return _MapUpdateOperation(
+    return _MapUpdateOperation<T>(
       id: handler.id,
       type: handler.updateType,
       key: key,
       value: value,
+      tag: tag,
       valueCodec: handler._valueCodec,
     );
   }
@@ -191,9 +215,8 @@ class _MapUpdateOperation<T> extends Operation {
   ) {
     var offset = 0;
     final keyLenRec = UVarint.read(body, offset: offset);
-    final keyLen = keyLenRec.value;
     offset = keyLenRec.nextOffset;
-    final keyEnd = offset + keyLen;
+    final keyEnd = offset + keyLenRec.value;
     if (keyEnd > body.length) {
       throw const FormatException('Truncated map update key');
     }
@@ -201,26 +224,30 @@ class _MapUpdateOperation<T> extends Operation {
     offset = keyEnd;
 
     final valLenRec = UVarint.read(body, offset: offset);
-    final valLen = valLenRec.value;
     offset = valLenRec.nextOffset;
-    final valEnd = offset + valLen;
+    final valEnd = offset + valLenRec.value;
     if (valEnd > body.length) {
       throw const FormatException('Truncated map update value');
     }
-    final valueBytes = Uint8List.sublistView(body, offset, valEnd);
-    final value = handler._valueCodec.decode(valueBytes);
+    final value =
+        handler._valueCodec.decode(Uint8List.sublistView(body, offset, valEnd));
+    offset = valEnd;
+
+    final tag = _readTagOrFloor(body, offset);
 
     return _MapUpdateOperation<T>(
       id: handler.id,
       type: handler.updateType,
       key: key,
       value: value,
+      tag: tag,
       valueCodec: handler._valueCodec,
     );
   }
 
   final String key;
   final T value;
+  final ORHandlerTag tag;
   final ValueCodec<T> valueCodec;
 
   @override
@@ -229,11 +256,12 @@ class _MapUpdateOperation<T> extends Operation {
     final keyBytes = utf8.encode(key);
     UVarint.write(keyBytes.length, out);
     out.add(keyBytes);
-
     final valBytes = valueCodec.encode(value);
     UVarint.write(valBytes.length, out);
-    out.add(valBytes);
-
+    out
+      ..add(valBytes)
+      ..add(tag.peerId.toUint8List())
+      ..add(tag.hlc.toUint8List());
     return out.toBytes();
   }
 
@@ -242,5 +270,17 @@ class _MapUpdateOperation<T> extends Operation {
         ...super.toPayload(),
         'key': key,
         'value': value,
+        'tag': tag.toString(),
       };
+}
+
+/// Reads a 24-byte [ORHandlerTag] starting at [offset], or returns the floor
+/// tag when the trailing 24 bytes are absent (a legacy, pre-tag operation).
+ORHandlerTag _readTagOrFloor(Uint8List body, int offset) {
+  if (offset + 24 > body.length) {
+    return CRDTMapHandler._floorTag;
+  }
+  final peerId = PeerId.fromUint8List(body, offset: offset);
+  final hlc = HybridLogicalClock.fromUint8List(body, offset: offset + 16);
+  return ORHandlerTag(peerId: peerId, hlc: hlc);
 }
