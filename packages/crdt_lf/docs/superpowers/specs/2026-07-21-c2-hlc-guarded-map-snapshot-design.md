@@ -2,7 +2,7 @@
 
 **Date:** 2026-07-21
 **Branch base:** `feat/fugue-sqrt-reconciled` (upstream-reconciled; C1 already landed)
-**Status:** design, revised per Opus review (2026-07-21), pending Opus re-review
+**Status:** design, revised twice per Opus review (2026-07-21), pending Opus re-review #2
 **Cluster:** C2 of the Phase-B triage (see `docs/superpowers/plans/2026-07-20-phase-b-triage.md`)
 
 ## Problem
@@ -12,196 +12,211 @@ Two replicas edit the same map key concurrently. Replica A's edit carries a
 **lower** HLC and is delivered to A only as a tail op (delayed sync channel).
 The CRDT contract says the lower-HLC concurrent write must **lose** — the
 higher-HLC write is causally authoritative. Both handlers currently violate
-this, because they discard per-key causal metadata at the snapshot boundary:
+this because they discard per-key causal metadata at the snapshot boundary:
 
 - **`CRDTMapHandler`** (`lib/src/handler/map/handler.dart`): internal state is a
   bare `Map<String, T>`. Apply is unconditional (`_mapInsert` → `state[key] =
-  value`; `_mapDelete` → `state.remove(key)`; `_mapUpdate` likewise). There is
-  no causal tag anywhere in the state, and the operation payloads
-  (`map/operation.dart`) carry none either. A snapshot (`getSnapshotState`,
-  lines 106-120) bakes only final key→value pairs. On reconstruction, a
-  causally-earlier tail op replayed over the snapshot **silently overwrites or
-  deletes** the baked value. Snapshot+tail then diverges from full replay.
+  value`; `_mapDelete` → `state.remove(key)`; `_mapUpdate` likewise), and the
+  operation payloads (`map/operation.dart`) carry no causal tag. A snapshot
+  (`getSnapshotState`, lines 106-120) bakes only final key→value pairs. On
+  reconstruction, a causally-earlier tail op replayed over the snapshot
+  **silently overwrites or deletes** the baked value → snapshot+tail diverges
+  from full replay.
 
 - **`CRDTORMapHandler`** (`lib/src/handler/or_map/handler.dart`): live entries
   already arbitrate by tag (`ORHandlerTag` = HLC + peerId) in
-  `ORMapState._state` (lines 320-345). But snapshot-seeded entries land in
-  `_snapshotOnly[key]` as **value only, with no tag** (lines 158-179), and any
-  concrete put calls `state._snapshotOnly.remove(key)` (line 228). So a
-  lower-HLC tail put discards the baked higher-HLC value and then wins
-  uncontested, because a tagless snapshot-only entry cannot participate in the
-  tag-max arbitration.
+  `ORMapState._state` (lines 320-345), but snapshot-seeded entries land in
+  `_snapshotOnly[key]` as **value only, no tag** (lines 158-179), and any
+  concrete put calls `state._snapshotOnly.remove(key)` (line 228). A lower-HLC
+  tail put discards the baked higher-HLC value and wins uncontested.
 
 Reproduced by the three cases in `test/map_fd_convergence_test.dart` (currently
 red): map set-vs-set, map delete-vs-insert, OR-map put-vs-put. Each compares a
-snapshot+tail reconstruction against a full-replay ground truth and asserts they
-converge.
+snapshot+tail reconstruction against a full-replay ground truth.
 
-This is the map-handler analogue of the Fugue F-D bug fixed in C1 (`f26ddc4` /
-this fork's `8358df8`+`49d6360`): a snapshot taken mid-concurrency loses the
-per-key causal metadata that decides which concurrent write is authoritative.
+This is the map-handler analogue of the Fugue F-D bug fixed in C1.
 
 ## The causal tag already exists and is proven correct
 
 `ORHandlerTag` (`lib/src/handler/tag.dart`) is `{peerId, hlc}` with a total
-order `compareTo` that is **(HLC, then PeerId)** — identical to `Change`'s sort
-order (`change.dart:318-324`) and `PeerId.compareTo`. OR-map already produces one
-per put via `_tag()` (`or_map/handler.dart:58-64`): `doc.prepareMutation()` then
-read `doc.hlc`, wrapped with `doc.peerId`. OR-map's **live-entry** arbitration on
+order `compareTo` = **(HLC, then PeerId)** — identical to `Change`'s sort order
+(`change.dart:318-324`) and `PeerId.compareTo`. OR-map produces one per put via
+`_tag()` (`or_map/handler.dart:58-64`). OR-map's **live-entry** arbitration on
 this tag is already correct; its only bug is at the snapshot boundary.
 
-**Design principle for this fix:** make the plain map arbitrate on the same
-embedded `ORHandlerTag`, on every code path, exactly as OR-map does for live
-entries — and fix both handlers' snapshot boundary so the winning tag survives
-serialization.
+**Design principle:** make the plain map arbitrate on the same embedded
+`ORHandlerTag` on every code path, exactly as OR-map does for live entries, and
+fix both handlers' snapshot boundary so the winning tag survives serialization.
 
 ## Chosen approach: B′ — embed the causal tag in the operation
 
 Each map operation carries an `ORHandlerTag`, assigned at creation via a
-`_tag()` helper mirroring OR-map's (`doc.prepareMutation()` + `doc.hlc` +
+map-local `_tag()` (mirroring OR-map: `doc.prepareMutation()` + `doc.hlc` +
 `doc.peerId`). The tag is **embedded in the operation payload** and is the sole
-source of truth for arbitration on **all** paths — local incremental apply, full
-recompute, and snapshot. Because the tag is fixed at op creation and read
-identically everywhere, the resulting value is **path-independent by
-construction**.
+arbitration key on **all** paths — local incremental apply, full recompute, and
+snapshot. Arbitration is pure **tag-max** (commutative), so the value is
+independent of arrival order.
 
-`Operation` and every other operation subclass are left **completely
-untouched**; only `map/operation.dart` gains a tag field (a narrow, one-file
-wire-format change, versus the fork's Approach A which de-`const`s six operation
-files). No change to `Handler.operations()` or the base `Handler` is required.
+`Operation` and every other operation subclass are left **untouched**; only
+`map/operation.dart` gains a tag field (a narrow, one-file wire-format change,
+versus the fork's Approach A which de-`const`s six operation files). No change
+to `Handler.operations()` or the base `Handler`.
 
 ### Approaches considered and rejected
 
-- **Approach A (verbatim fork port, `7a452b2`):** adds mutable `hlc`/`author`
-  fields to the shared `Operation` base and de-`const`s all six operation
-  subclasses. Larger, cross-cutting upstream divergence. Rejected on
-  mergeability. *Also* buggy on the warm-cache path (below).
+- **Approach A (verbatim fork port, `7a452b2`):** mutable `hlc`/`author` on the
+  shared `Operation` base + de-`const` of all six operation subclasses. Rejected
+  on mergeability; also buggy on the warm-cache path.
 
-- **Approach B (additive `operationsWithMeta`, reading `Change.hlc` on the
-  recompute path only):** the initial version of this spec. Rejected after Opus
-  review: it relied on stamping local incremental writes with a *synthetic*
-  HLC that is strictly **lower** than the op's eventual `change.hlc` (the clock
-  is not ticked until transaction flush, `document.dart:638`). When the read
-  cache is warm at write time, `takeSnapshot()` reads that cache
-  (`document.dart:811`) and **bakes the too-low HLC into the snapshot**,
-  reintroducing the exact F-D divergence this fix targets. The three acceptance
-  tests never read `value` before snapshotting, so the cache is cold and the
-  hole is invisible to them — it only appears on the common warm-cache
-  production path. Embedding the tag in the operation (B′) removes the synthetic
-  HLC entirely: there is no separate "recompute" tag to diverge from.
+- **Approach B (additive `operationsWithMeta`, reading `Change.hlc` only on the
+  recompute path):** rejected after Opus review #1 — it stamped local
+  incremental writes with a *synthetic* HLC strictly **below** the op's eventual
+  `change.hlc` (clock ticks only at flush, `document.dart:638`); a warm read
+  cache at snapshot time (`takeSnapshot` reads `value`, `document.dart:811`)
+  baked the too-low HLC → reintroduced the F-D divergence. Embedding the tag in
+  the op (B′) removes the synthetic value entirely.
 
-### Why B′ has no warm-cache hole
+### Why arbitration must be pure tag-max (commutative)
 
-The incremental cache path (`registerOperation` → `incrementCachedState`,
-`document.dart:688`) is local-only; every remote/imported change invalidates the
-cache (`document.dart:528/585/547-590`) and forces full recompute. Under B′ this
-distinction stops mattering for correctness: the incremental path reads the
-op's **embedded** tag (already assigned), and so does the recompute path, and so
-does the snapshot. All three see the identical tag. There is no synthetic value
-that can leak through a snapshot.
+A snapshot **collapses** the operation prefix into one entry per key. Any tail
+op may carry a tag **lower** than tags already folded into the snapshot. Only a
+**commutative, order-independent** merge (tag-max wins) can correctly fold such
+a tail op onto a collapsed snapshot; any *order-sensitive* rule (e.g. "apply in
+tag order", or "update only if currently present") cannot, because the state at
+the tail op's tag-position has been collapsed away. This is the root cause of
+both blocking findings in review #2 (B1 compound, B2 update-on-absent) and
+dictates the rules below: **every** map op is reduced to a commutative tagged
+write or tagged tombstone.
 
-## Plain map: faithful tagged state + guarded apply
+## Plain map: faithful tagged state + commutative apply
 
 ### Operation payload
 `_MapInsertOperation`, `_MapUpdateOperation`, `_MapDeleteOperation` each gain a
 `final ORHandlerTag tag`, assigned in `fromHandler` via a map-local `_tag()`
-(same recipe as OR-map). The tag is serialized in `toBytes`/`toBodyBytes` and
-restored by the operation factory. (Exact byte layout — reuse OR-map's tag
-codec — pinned in the plan.)
+(same recipe as OR-map). The tag is serialized in `toBodyBytes` and restored by
+the operation factory, appended **after** the existing fields so the additive
+layout is easy to reason about.
+
+**Legacy op decode (resolves Opus N1):** `fromBodyBytes` reads the tag only if
+tag bytes remain after the existing fields; a legacy op (no tag bytes) is
+assigned the **floor tag** (below). This keeps any pre-fork persisted changes
+decodable.
 
 ### State
 Internal state becomes `Map<String, _MapEntry<T>>` with
-`_MapEntry { T value, ORHandlerTag tag, bool deleted }`. A delete is a
-**first-class tombstone entry** stamped with the delete op's tag (so a
-concurrent lower-tag write can be compared against it and rejected), not a
-silent removal. The public `value` getter projects non-deleted entries to
-`Map<String, T>`.
+`_MapEntry { T value, ORHandlerTag tag, bool deleted, bool isFloor }`. A delete
+is a **first-class tombstone** stamped with the delete op's tag (so a concurrent
+lower-tag write is compared against it and rejected), not a silent removal. The
+public `value` getter projects non-deleted entries to `Map<String, T>`.
 
-### Arbitration (pinned — resolves Opus Should-fix 3b)
-For an incoming op with tag `T` against the stored entry `E` for the key
-(applied identically on the incremental and recompute paths):
+### Arbitration (pinned — commutative; resolves Opus B2, S2)
+Insert, update, and delete are **all reduced to a tagged write**; the only
+difference is the `deleted` flag (delete → true; insert/update → false). For an
+incoming op with tag `T` against the stored entry `E`:
 
-- **Key absent (no `E`):**
-  - insert / delete → create `E` = `{value|—, T, deleted: op is delete}`.
-  - **update → no-op** (preserves upstream's "update only if present"; an
-    update to a never-observed key is dropped).
-- **Key present (`E` exists, live or tombstone):** the op mutates `E` **iff
-  `T.compareTo(E.tag) > 0`** (strict domination; ties lose — see legacy note).
-  On win:
-  - insert → `E = {value, T, deleted: false}`.
-  - delete → `E = {E.value, T, deleted: true}` (tombstone advances).
-  - update → `E = {value, T, deleted: false}` (a dominating update writes a live
-    value; it may resurrect a dominated tombstone — this is order-independent
-    and convergent, and matches "an update newer than the delete wins").
+- **Key absent:** create `E`. (This is the B2 fix: `update` on an absent key
+  **creates a tagged entry** rather than being a silent no-op — the only
+  snapshot-collapsible, convergent choice. Observable change: `map.update(k,v)`
+  on a never-present key now establishes `k=v`. No existing test asserts the old
+  no-op behavior — `test/handler/map/handler_test.dart:34` calls it with no
+  following assertion.)
+- **Key present (`E` exists):** the op wins **iff `_tagDominates(T, E)`**, where
+  `_tagDominates` is: a **non-floor** `T` beats a floor `E`; else `T.compareTo(
+  E.tag) > 0` (strict; equal tags lose — floors always lose, see below). On win:
+  insert/update → `E = {value, T, deleted:false, isFloor:false}`; delete →
+  `E = {E.value, T, deleted:true, isFloor:false}`.
 
-This rule is a pure function of the set of (op, tag) pairs seen, so it converges
-regardless of arrival order.
+Because insert/update/delete are all commutative tag-max writes, the resulting
+per-key entry is a pure function of the `(op, tag, deleted)` set — order- and
+path-independent. (`update` resurrecting a dominated tombstone falls out of this
+naturally and is convergent; covered by a test.)
 
 ### Incremental path
 `incrementCachedState` (local-only) applies the op using the op's **own embedded
-tag** — no synthetic value. Correct and path-identical to recompute.
+tag** — no synthetic value, identical to recompute.
 
-### `compound()` (pinned — resolves Opus Should-fix 3a)
-The plain map overrides `compound()` (`map/handler.dart:174-221`) to collapse
-same-key writes in a transaction. Each compacted op is created via `fromHandler`,
-which assigns a **fresh** tag at compaction time (transaction flush). The
-compacted op is the only one entering history, carries exactly one tag, and is
-arbitrated normally. No special-casing beyond ensuring `fromHandler` (hence the
-tag assignment) runs for compacted ops.
+### `compound()` (pinned — resolves Opus B1)
+`compound()` (`map/handler.dart:174-221`) collapses same-key writes in a
+transaction. The compacted op **inherits the tag of `current`** (the last folded
+op), which is the max tag among the folded ops (the local clock is monotonic
+across the transaction) — it does **not** mint a fresh tag via `_tag()`.
+Consequence: the tag the incremental cache converged to equals the tag that
+enters history equals the tag baked into a snapshot, on every path. (The earlier
+draft minted a fresh flush-time tag `h3 > h2`; the warm cache kept `h2`, the
+snapshot baked `h2`, but history had `h3` → divergence. Threading `current.tag`
+closes this.) Implementation: the `compound` builders take `current.tag` instead
+of calling the tag-assigning `fromHandler` variant, or call a `fromHandler`
+overload that accepts an explicit tag.
 
-### Faithful snapshot
+### Faithful snapshot (resolves Opus S3)
 `getSnapshotState` encodes `{key, value, tag, deleted}` per entry (tombstones
-included); `_initialState` decodes it back into `_MapEntry`s.
-**Backward compatibility:** a legacy tagless snapshot (upstream's value-only
-format) decodes to entries with a **floor tag** — one that (a) is strictly
-dominated by any real op tag and (b) **loses ties**, so a legacy-baked value can
-never spuriously beat a real op. This reproduces upstream's prior
-last-writer-by-arrival semantics on that path (a later tail op always overwrote
-the seed), which is the most faithful behavior possible without metadata. A
-format discriminator (version byte or length/​shape check) distinguishes new
-tagged snapshots from legacy ones; exact mechanism pinned in the plan.
+included). To defeat the warm-cache/compound interaction defensively, it
+serializes from the **faithful `_MapEntry` state** (the cache is now faithful
+because of the compound fix, but computing from `_computeState()` when cold is
+already the path). `_initialState` decodes back into `_MapEntry`s.
 
-## OR-map: tagged snapshot-only entries, reconciled with remove()
+**Format discriminator (S3):** legacy plain-map snapshots begin with a UVarint
+entry count (`map/handler.dart:262`), so a plain "version byte" could collide
+with a legacy `count`. The new format is prefixed with a **reserved marker byte
+`0xFF`** — not a valid single-byte UVarint value that a legacy count would
+produce for the small counts a first byte could be confused with, and
+unambiguous because legacy readers never wrote it. A stream **not** starting
+with `0xFF` is decoded as the legacy value-only format; entries from it get the
+**floor tag** (`isFloor:true`).
+
+### Floor tag (pinned — resolves Opus S2)
+Legacy-decoded entries (from a legacy snapshot or a tagless op) are marked
+`isFloor:true`. `_tagDominates` treats a floor entry as **strictly losing to any
+non-floor tag, including on ties** — so a legacy-baked value can never beat a
+real op, reproducing upstream's prior last-writer-by-arrival semantics (a later
+tail op always overwrote the seed). The concrete stored tag for a floor entry is
+`ORHandlerTag(HybridLogicalClock(l:0,c:0), PeerId.empty())`
+(`HybridLogicalClock` asserts `l,c >= 0` so `(0,0)` is the global-min HLC;
+`PeerId.empty()` = `''` sorts before every real UUID peer), but arbitration
+relies on the explicit `isFloor` flag, **not** on the tag value alone, so it is
+robust even against a real op injected at `physicalTime:0`.
+
+## OR-map: fold tagged snapshot-only entries into `_live`/`_all`
 
 The live-entry tag arbitration already present is correct; the fix is confined
 to the snapshot boundary — but must be reconciled with `remove()`.
 
-### Tagged snapshot-only entries
-Snapshot-only entries carry the **winning `ORHandlerTag`** (the tag of whichever
-put won the key as of snapshot time). `getSnapshotState` serializes
-`{key, value, tag}` per key; `_computeState` seeds the snapshot-only entry with
-that tag.
+### Tagged snapshot-only entries become ordinary entries (resolves Opus S1)
+`getSnapshotState` serializes `{key, value, tag}` per live key (the winning
+`ORHandlerTag`). On load, `_computeState` seeds each as a **real `ORMapEntry`
+into both `_all` and `_live`** — **not** into the separate `_snapshotOnly` map.
+Then:
+- Tag-max arbitration in `_state` treats it identically to any live entry (no
+  special-casing; a put displaces it only if the put's tag dominates).
+- `remove()` → `_allTagsForKey(key)` reads `_all` (`or_map/handler.dart:297`),
+  now including the seeded tag, so `remove('k')` tombstones it and the key
+  correctly disappears. (This is the S1 fix: the earlier draft only made the tag
+  *visible* to `_all`, but the tombstone path removes from `_live`, and a
+  `_snapshotOnly` entry was never in `_live` — so remove silently failed.
+  Seeding into `_live` closes it, through one code path with no double-handling.)
 
-### Fold snapshot-only into arbitration AND into `_all` (pinned — resolves Opus Should-fix 2)
-- In `_state`, the tagged snapshot-only entry participates in the **same tag-max
-  comparison** as live entries (it is a floor reference, not unconditionally
-  overridden). The unconditional `state._snapshotOnly.remove(key)` on every put
-  (`or_map/handler.dart:228`) is dropped; a put displaces the snapshot-only
-  value only if its tag dominates.
-- **Crucially**, a tagged snapshot-only entry's tag must also be visible to
-  `remove()`. `remove()` builds its tombstone set from `_allTagsForKey(key)`,
-  which reads only `_all` (`ORMapState:297-303`). So the snapshot-only tag is
-  **registered into `_all`** (or `_allTagsForKey` unions it in) when seeded, so
-  a local `remove('k')` tombstones the snapshot-only entry and the key correctly
-  disappears. Without this, deletes silently fail on snapshot-loaded keys.
-- `_tagStateRemove`'s `removeAll` shortcut (`or_map/handler.dart:238-240`) is
-  reconciled: for a **tagged** snapshot-only entry, removal goes through the tag
-  tombstone path (above); the unconditional `_snapshotOnly.remove(key)` remains
-  only for **legacy tagless** snapshot-only entries.
+`_snapshotOnly` is retained **only** for **legacy tagless** snapshot entries,
+which keep today's behavior: overridable by any put, removed via the
+`removeAll` shortcut (`or_map/handler.dart:238-240`). Tagged entries never enter
+`_snapshotOnly`, so the two paths do not interact.
 
-### Backward compatibility
-A legacy tagless snapshot-only entry (no tag) behaves as today — overridable by
-any concrete put, and removed via the `removeAll` shortcut — preserving current
-semantics for old snapshots.
+### Remove-vs-concurrent-put across a snapshot (addresses Opus S4)
+OR-map is **observed-remove**: `remove()` tombstones only the tags it has
+observed. A **concurrent** put (tag unseen by the remove) is therefore *not*
+tombstoned and legitimately remains present — in **both** snapshot+tail and full
+replay — so the two converge. This is correct add-wins-on-concurrent OR
+semantics, not a divergence. We therefore **do not** bake tombstone tag-sets
+into the OR-map snapshot (avoiding unbounded snapshot growth). A convergence
+test (below) pins this; if it fails during implementation, revisit.
 
 ## What is explicitly out of scope
 
 - **C3 (`ImportResult`)** — separate, later spec.
 - Changing the `Operation` base class or any operation subclass other than
-  `map/operation.dart` (which gains an embedded tag).
+  `map/operation.dart`.
 - Changing `operations()` or the base `Handler`.
 - The Fugue handlers (C1, already landed).
-- Any perf work (C1's incremental-materialization is unrelated and complete).
+- Any perf work.
 
 ## Testing strategy
 
@@ -209,57 +224,59 @@ Standing constraint: lots of tests, since this is our fork.
 
 - **Acceptance (must go green):** the three existing cases in
   `test/map_fd_convergence_test.dart`.
-- **New — plain map (must include the warm-cache case Opus flagged):**
-  1. **Warm-cache snapshot:** read `mapA.value` *before* the final local `set`
-     (warming the cache), then `takeSnapshot`, then deliver a causally-earlier
-     tail op; assert snapshot+tail == full replay. This is the case that
-     defeats Approach B and must pass under B′.
-  2. Per-key-tag snapshot round-trip (encode → decode → identical projected
-     value and identical arbitration outcome on a following lower-tag tail op).
-  3. Tombstone survives a snapshot round-trip; a concurrent lower-tag insert
-     does not resurrect it.
-  4. Update-over-tombstone across the snapshot boundary: dominating update
-     resurrects; dominated update does not; both equal full replay.
-  5. Legacy value-only snapshot decodes and still converges (floor-tag,
-     tie-losing path).
+- **New — plain map (the cases the review exposed):**
+  1. **Warm-cache single write then snapshot then earlier tail op** — read
+     `mapA.value` before the final `set` (warm the cache), snapshot, deliver a
+     causally-earlier tail op; assert snapshot+tail == full replay.
+  2. **Warm-cache multi-write SAME-KEY transaction then snapshot** — read
+     `value`, run `runInTransaction(() { set(k,v1); set(k,v2); })` (triggers
+     `compound()`), snapshot, deliver a tail op with a tag between the folded
+     op tags; assert snapshot+tail == full replay. (Guards B1.)
+  3. **Bare `update` on absent key, snapshot, then late lower-tag insert** —
+     assert snapshot+tail == full replay (guards B2); and assert
+     `update` on an absent key creates the entry (pins the new semantic).
+  4. Per-key-tag snapshot round-trip; tombstone survives round-trip; a
+     concurrent lower-tag insert does not resurrect it.
+  5. Update-over-tombstone: dominating update resurrects; dominated update does
+     not; both equal full replay.
+  6. Legacy value-only snapshot (no `0xFF` marker) decodes to floor entries and
+     still converges; a real op always beats a floor entry, including on tie.
+  7. Legacy tagless op decode assigns floor tag and still converges.
 - **New — OR-map:**
   1. Snapshot-only entry retains winning tag across round-trip; lower-tag tail
      put does not displace a higher-tag baked value.
-  2. **`remove()` after loading a tagged snapshot-only entry** deletes the key
-     (guards Should-fix 2).
-  3. Legacy tagless snapshot-only entry still overridable and removable.
-- **Non-regression:** full `dart test` suite; `dart analyze lib test` clean;
-  sibling packages (`crdt_socket_*`, examples) analyze clean.
-- **Determinism:** re-run the map F-D file 15× to confirm no flakes (the
-  committed test versions already encode causal ordering deterministically).
+  2. **`remove()` after loading a tagged snapshot-only entry deletes the key**
+     (guards S1).
+  3. **Remove-vs-concurrent-put across a snapshot converges** (pins S4).
+  4. Legacy tagless snapshot-only entry still overridable and removable.
+- **Non-regression:** full `dart test`; `dart analyze lib test` clean; sibling
+  packages (`crdt_socket_*`, examples) analyze clean.
+- **Determinism:** re-run the map F-D file 15× to confirm no flakes.
 
 ## Mergeability
 
 B′ touches only: `map/operation.dart` (embedded tag), `map/handler.dart`
-(tagged state + guarded apply + faithful snapshot), `or_map/handler.dart`
-(tagged snapshot-only + `_all`/`remove` reconciliation), and the map/or-map
-snapshot formats. It changes **zero** shared types (`Operation`, `Handler`,
-`operations()`) and **zero** unrelated handlers (list, text, or_set, register,
-fugue). This is a strictly smaller upstream-divergence surface than either the
-fork's Approach A (six operation files) or the earlier Approach B (a new base
-`Handler` method).
+(tagged state + commutative apply + faithful snapshot + compound tag threading),
+`or_map/handler.dart` (tagged snapshot-only folded into `_live`/`_all`), and the
+map/or-map snapshot formats. It changes **zero** shared types (`Operation`,
+`Handler`, `operations()`) and **zero** unrelated handlers. Strictly smaller
+upstream-divergence surface than Approach A (six operation files) or the earlier
+Approach B (a new base `Handler` method).
 
-## Risks
+## Risks / known costs
 
-- **Map operation wire-format change.** Adding an embedded tag changes
-  `map/operation.dart` encoding. Mitigated by reusing OR-map's existing tag
-  codec and by the backward-compatible snapshot decode. Cross-version op
-  compatibility is fork-local; documented in the plan.
-- **Snapshot format change (both handlers).** Grows per-key metadata. Mitigated
-  by backward-compatible decode (legacy → floor tag, tie-losing). Old snapshots
-  still load.
-- **OR-map `_all`/`remove` reconciliation.** Folding snapshot-only tags into
-  `_all` must not regress existing live-only delete behavior; covered by
-  full-suite non-regression plus the new OR-map remove test.
-- **Update resurrection semantics.** The pinned rule (dominating update over a
-  tombstone resurrects) is a deliberate, convergent choice; called out here and
-  covered by test 4 so a reviewer can confirm intent.
-- **Determinism of the `_tag()` clock interaction.** The map's `_tag()` uses
-  `prepareMutation()` + `doc.hlc` at op creation, exactly like OR-map. Since the
-  embedded tag — not `change.hlc` — is authoritative, the later flush-time clock
-  tick does not affect arbitration. Confirmed against OR-map's proven behavior.
+- **Map op wire-format change.** Reuses OR-map's tag codec; legacy ops decode to
+  floor tag (N1). Fork-local; documented in the plan.
+- **Snapshot format change (both handlers).** `0xFF`-prefixed for the plain map;
+  legacy → floor. Old snapshots still load.
+- **`update` semantic change.** `update` on an absent key now creates the entry.
+  Deliberate and necessary for snapshot-collapsible convergence; documented and
+  tested. No existing test relies on the old no-op.
+- **Tombstone / snapshot growth (Opus N2).** First-class tombstones are retained
+  and serialized; delete-heavy maps grow and snapshots don't shrink. Inherent to
+  convergence (a concurrent lower-tag write must lose to a delete) — the same
+  cost OR-map already pays for tombstoned tags. No safe GC without a stability
+  frontier; called out as a known limitation, not addressed here.
+- **OR-map `_live`/`_all` seeding.** Folding snapshot-only into the normal
+  representation must not regress live-only behavior; covered by full-suite
+  non-regression plus the new OR-map tests.
