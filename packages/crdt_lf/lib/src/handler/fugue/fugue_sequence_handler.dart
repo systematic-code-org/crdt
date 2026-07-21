@@ -31,6 +31,11 @@ class FugueState<T, V> {
   /// Public, read-only view of the current visible nodes (see [_nodes]).
   List<FugueValueNode<T>> get nodes => _nodes;
 
+  /// The underlying Fugue tree (source of truth). Exposed read-only so a
+  /// handler in another library can serialize/restore the full topology for a
+  /// faithful snapshot.
+  FugueTree<T> get tree => _tree;
+
   /// The public value, resolved lazily from the already-resolved node list
   /// (not the tree directly — [_nodes] is the single source of truth for
   /// the live sequence, so there is only one full-traversal path, not two).

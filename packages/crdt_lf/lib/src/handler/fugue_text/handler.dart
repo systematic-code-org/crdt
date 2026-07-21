@@ -167,6 +167,49 @@ class CRDTFugueTextHandler
   FugueTextState createEmptyState() => FugueTextState.empty();
 
   @override
+  Uint8List getSnapshotState() {
+    // Faithful snapshot: serialize the WHOLE tree (tombstones + parent/side
+    // topology), not just the live nodes. T=String is JSON-safe. `utf8.encode`
+    // already returns a Uint8List, so no re-wrap is needed.
+    final tree = cachedOrComputedState().tree;
+    return utf8.encode(jsonEncode(tree.toJson()));
+  }
+
+  @override
+  FugueTextState computeState() {
+    // Restore the tree faithfully from the snapshot (or empty), then replay
+    // uncovered operations. FugueTree.fromJson rebuilds the sqrt index.
+    final snapshot = lastSnapshot();
+    final tree = snapshot == null
+        ? FugueTree<String>.empty()
+        : FugueTree<String>.fromJson(
+            jsonDecode(utf8.decode(snapshot)) as Map<String, dynamic>,
+          );
+    final state = FugueTextState(tree);
+    for (final operation in operations()) {
+      applyToTree(tree, state, operation);
+    }
+    return state;
+  }
+
+  @override
+  Iterable<FugueElementID> knownElementIds() sync* {
+    // Seed the counter from ALL ids in the snapshot tree (tombstones included)
+    // so a pruned tombstone's (peerId, counter) is never re-minted, plus every
+    // id this peer produced in the uncovered history.
+    final snapshot = lastSnapshot();
+    if (snapshot != null) {
+      final tree = FugueTree<String>.fromJson(
+        jsonDecode(utf8.decode(snapshot)) as Map<String, dynamic>,
+      );
+      yield* tree.allNodeIds;
+    }
+    for (final op in operations()) {
+      yield* producedElementIds(op);
+    }
+  }
+
+  @override
   void applyToTree(
     FugueTree<String> tree,
     FugueTextState state,
