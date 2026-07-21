@@ -202,42 +202,33 @@ class FugueTree<T> {
     required FugueElementID leftOrigin,
     required FugueElementID rightOrigin,
   }) {
-    // Determine if the new node should be a left or right child
+    // Determine if the new node should be a left or right child.
+    //
+    // Fugue insert rule (arXiv:2305.00583; reference `fugue-simple`): the new
+    // node sits between [leftOrigin] and its in-order successor [rightOrigin].
+    // If [rightOrigin] is a *descendant* of [leftOrigin] (an immutable,
+    // apply-order-independent property), the new node becomes a LEFT child of
+    // [rightOrigin]; otherwise a RIGHT child of [leftOrigin].
     FugueNode<T> newNode;
 
-    if (!leftOrigin.isNull &&
-        _nodes.containsKey(leftOrigin) &&
-        !rightOrigin.isNull &&
-        _nodes.containsKey(rightOrigin)) {
-      // Check if rightOrigin is a right child of leftOrigin
-      final leftOriginTriple = _nodes[leftOrigin]!;
-      if (leftOriginTriple.rightChildren.contains(rightOrigin)) {
-        // Insert as left child of rightOrigin to maintain order
-        newNode = FugueNode<T>(
-          id: newID,
-          value: value,
-          parentID: rightOrigin,
-          side: FugueSide.left,
-        );
-      } else {
-        // Insert as right child of leftOrigin
-        newNode = FugueNode<T>(
-          id: newID,
-          value: value,
-          parentID: leftOrigin,
-          side: FugueSide.right,
-        );
-      }
-    } else if (!leftOrigin.isNull && _nodes.containsKey(leftOrigin)) {
-      // The new node will be a right child of leftOrigin
+    final leftExists = !leftOrigin.isNull && _nodes.containsKey(leftOrigin);
+    final rightExists = !rightOrigin.isNull && _nodes.containsKey(rightOrigin);
+
+    if (leftExists && rightExists && _isDescendant(rightOrigin, leftOrigin)) {
+      newNode = FugueNode<T>(
+        id: newID,
+        value: value,
+        parentID: rightOrigin,
+        side: FugueSide.left,
+      );
+    } else if (leftExists) {
       newNode = FugueNode<T>(
         id: newID,
         value: value,
         parentID: leftOrigin,
         side: FugueSide.right,
       );
-    } else if (!rightOrigin.isNull && _nodes.containsKey(rightOrigin)) {
-      // The new node will be a left child of rightOrigin
+    } else if (rightExists) {
       newNode = FugueNode<T>(
         id: newID,
         value: value,
@@ -245,7 +236,6 @@ class FugueTree<T> {
         side: FugueSide.left,
       );
     } else if (leftOrigin.isNull) {
-      // If leftOrigin is null, the new node will be a right child of the root
       newNode = FugueNode<T>(
         id: newID,
         value: value,
@@ -253,7 +243,6 @@ class FugueTree<T> {
         side: FugueSide.right,
       );
     } else {
-      // If neither leftOrigin nor rightOrigin exists, insert at the beginning
       newNode = FugueNode<T>(
         id: newID,
         value: value,
@@ -262,7 +251,6 @@ class FugueTree<T> {
       );
     }
 
-    // Add the node to the tree
     _addNodeToTree(newNode);
   }
 
@@ -315,28 +303,28 @@ class FugueTree<T> {
     );
     _nodes[node.id] = nodeTriple;
 
-    // Update the parent's children list
-    if (node.side == FugueSide.left) {
-      _nodes[parentID]!.leftChildren.add(node.id);
-    } else {
-      _nodes[parentID]!.rightChildren.add(node.id);
-    }
+    // Insert into the parent's children list in deterministic sender order,
+    // capturing the sorted position so the √n index can find the true in-order
+    // predecessor (sorted insertion breaks the old append-order assumption).
+    final siblings = node.side == FugueSide.left
+        ? _nodes[parentID]!.leftChildren
+        : _nodes[parentID]!.rightChildren;
+    final siblingIndex = _insertSiblingInOrder(siblings, node.id);
 
-    _indexInsert(node);
+    _indexInsert(node, siblingIndex);
   }
 
-  /// Keeps [_index] in sync after [node] has been linked into the tree.
-  void _indexInsert(FugueNode<T> node) {
+  /// Keeps [_index] in sync after [node] has been linked into the tree at
+  /// sorted position [siblingIndex] among its same-side siblings.
+  void _indexInsert(FugueNode<T> node, int siblingIndex) {
     final isLive = node.value != null;
 
-    // Re-linking a previously-seen id (e.g. a resurrected tombstone): keep its
-    // position, just refresh liveness.
     if (_index.contains(node.id)) {
       _index.setLive(node.id, live: isLive);
       return;
     }
 
-    final predecessor = _indexPredecessorFor(node);
+    final predecessor = _indexPredecessorFor(node, siblingIndex);
     if (predecessor == null) {
       _index.insertAtFront(node.id, live: isLive);
     } else {
@@ -344,34 +332,43 @@ class FugueTree<T> {
     }
   }
 
-  /// The in-order predecessor of [node] (just appended as the last child on its
-  /// side), or `null` when [node] sorts at the very front of the sequence.
-  FugueElementID? _indexPredecessorFor(FugueNode<T> node) {
+  /// The in-order predecessor of [node], just inserted at sorted position
+  /// [siblingIndex] among its same-side siblings — or `null` when [node] sorts
+  /// at the very front of the sequence.
+  FugueElementID? _indexPredecessorFor(FugueNode<T> node, int siblingIndex) {
     final parentID = node.parentID;
     final parentTriple = _nodes[parentID]!;
     final siblings = node.side == FugueSide.left
         ? parentTriple.leftChildren
         : parentTriple.rightChildren;
 
-    // A previous sibling exists: predecessor is the in-order-last node of its
-    // subtree.
-    if (siblings.length >= 2) {
-      return _inOrderLastOfSubtree(siblings[siblings.length - 2]);
+    // A preceding sibling exists (sorted position > 0): predecessor is the
+    // in-order-last node of that sibling's subtree.
+    if (siblingIndex > 0) {
+      return _inOrderLastOfSubtree(siblings[siblingIndex - 1]);
     }
 
-    // [node] is the first child on its side.
+    // siblingIndex == 0: [node] sorts to the front of its side.
     if (node.side == FugueSide.right) {
       if (parentID == _rootID) {
-        // The root emits no value, so the predecessor is the in-order-last node
-        // of the root's left subtree, or the front if there is none.
+        // Root emits no value: predecessor is the in-order-last of the root's
+        // left subtree, or the front if there is none.
         final left = parentTriple.leftChildren;
         return left.isEmpty ? null : _inOrderLastOfSubtree(left.last);
       }
-      // A node immediately precedes its first right child in traversal order.
+      // A node immediately precedes its first right child.
       return parentID;
     }
 
-    // First left child: it sorts immediately before its parent.
+    // Front-left insertion.
+    if (siblings.length > 1) {
+      // Other left children already exist: [node] sorts immediately before the
+      // old first child's subtree, i.e. before that subtree's in-order-first
+      // node. (Upstream's predecessorOf(parentID) is wrong here — it points at
+      // the in-order-last of the existing left subtree.)
+      return _index.predecessorOf(_leftmostDescendant(siblings[1]));
+    }
+    // Sole left child: it sorts immediately before its parent.
     if (parentID == _rootID) {
       return null;
     }
@@ -386,6 +383,53 @@ class FugueTree<T> {
       current = _nodes[current]!.rightChildren.last;
     }
     return current;
+  }
+
+  /// The leftmost descendant of [id]: follow the first left child repeatedly
+  /// until a node with no left children. The in-order-first node of [id]'s
+  /// subtree.
+  FugueElementID _leftmostDescendant(FugueElementID id) {
+    var current = id;
+    while (true) {
+      final triple = _nodes[current];
+      if (triple == null || triple.leftChildren.isEmpty) {
+        return current;
+      }
+      current = triple.leftChildren.first;
+    }
+  }
+
+  /// Whether [ancestor] is a strict ancestor of [descendant]. Walks immutable
+  /// parent pointers, so the result is apply-order independent.
+  bool _isDescendant(FugueElementID descendant, FugueElementID ancestor) {
+    var current = descendant;
+    while (_nodes.containsKey(current)) {
+      final parent = _nodes[current]!.node.parentID;
+      if (parent.isNull) {
+        return false;
+      }
+      if (parent == ancestor) {
+        return true;
+      }
+      current = parent;
+    }
+    return false;
+  }
+
+  /// Inserts [id] into [siblings] keeping ascending `replicaID` order (the
+  /// Fugue same-side sibling rule — sender only, never counter). Returns the
+  /// index [id] was inserted at.
+  static int _insertSiblingInOrder(
+    List<FugueElementID> siblings,
+    FugueElementID id,
+  ) {
+    var i = 0;
+    while (i < siblings.length &&
+        siblings[i].replicaID.compareTo(id.replicaID) < 0) {
+      i += 1;
+    }
+    siblings.insert(i, id);
+    return i;
   }
 
   /// Rebuilds [_index] from the tree in `O(n)`, used after deserialization.
@@ -462,9 +506,11 @@ class FugueTree<T> {
 
     final nodeTriple = _nodes[nodeID]!;
 
-    // 1. If it has right children, the next is the first right child
+    // 1. If it has right children, the in-order successor is the LEFTMOST
+    //    descendant of the first right child (traversal visits a node's left
+    //    subtree before the node itself).
     if (nodeTriple.rightChildren.isNotEmpty) {
-      return nodeTriple.rightChildren.first;
+      return _leftmostDescendant(nodeTriple.rightChildren.first);
     }
 
     // Fast path: the in-order-last structural node has no successor. The climb
