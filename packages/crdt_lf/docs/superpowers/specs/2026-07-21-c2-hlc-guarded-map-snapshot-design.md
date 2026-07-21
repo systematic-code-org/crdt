@@ -2,7 +2,8 @@
 
 **Date:** 2026-07-21
 **Branch base:** `feat/fugue-sqrt-reconciled` (upstream-reconciled; C1 already landed)
-**Status:** design, revised twice per Opus review (2026-07-21), pending Opus re-review #2
+**Status:** design, revised three times per Opus review (2026-07-21); core
+commutative-tag-max approach confirmed sound; ready for implementation plan
 **Cluster:** C2 of the Phase-B triage (see `docs/superpowers/plans/2026-07-20-phase-b-triage.md`)
 
 ## Problem
@@ -135,18 +136,32 @@ naturally and is convergent; covered by a test.)
 `incrementCachedState` (local-only) applies the op using the op's **own embedded
 tag** — no synthetic value, identical to recompute.
 
-### `compound()` (pinned — resolves Opus B1)
+### `compound()` (pinned — resolves Opus B1 and the follow-on delete+update hole)
 `compound()` (`map/handler.dart:174-221`) collapses same-key writes in a
-transaction. The compacted op **inherits the tag of `current`** (the last folded
-op), which is the max tag among the folded ops (the local clock is monotonic
-across the transaction) — it does **not** mint a fresh tag via `_tag()`.
-Consequence: the tag the incremental cache converged to equals the tag that
-enters history equals the tag baked into a snapshot, on every path. (The earlier
-draft minted a fresh flush-time tag `h3 > h2`; the warm cache kept `h2`, the
-snapshot baked `h2`, but history had `h3` → divergence. Threading `current.tag`
-closes this.) Implementation: the `compound` builders take `current.tag` instead
-of calling the tag-assigning `fromHandler` variant, or call a `fromHandler`
-overload that accepts an explicit tag.
+transaction. **Under pure tag-max the net effect of a same-key run is exactly
+its highest-tag op, which — because the local clock is monotonic across the
+transaction — is always `current`.** So `compound(accumulator, current)`
+returns **`current` unchanged** for same-key ops (carrying `current`'s own
+embedded tag), and `null` for different keys (as today). The entire
+kind-folding cascade (`map/handler.dart:184-220`) is **obsolete** under the
+principle and is removed.
+
+This closes two holes at once:
+- **B1 (fresh flush-time tag).** The old cascade rebuilt the compacted op via
+  the tag-assigning `fromHandler`, minting a fresh tag `h3 > h2` that the warm
+  cache (converged to `h2`) never saw — snapshot baked `h2`, history had `h3` →
+  divergence. Returning `current` means the tag the incremental cache converged
+  to == the tag that enters history == the tag baked into a snapshot.
+- **The delete+update fold.** The old branch folded `delete + update → delete`
+  (`map/handler.dart:211-213`), valid only under the abandoned "update is a
+  no-op on an absent key" rule. Under the new principle `update` is an
+  unconditional tagged write that resurrects a dominated tombstone, so
+  incremental apply of `delete@h1; update@h2` yields `{k:v}` while the old fold
+  produced a `DELETE` → cold replay `{}` → divergence. Returning `current`
+  (the `update`) makes all paths agree on `{k:v}`.
+
+A transaction-scoped `delete`-then-`update` (and `insert; delete; update`)
+convergence test guards this.
 
 ### Faithful snapshot (resolves Opus S3)
 `getSnapshotState` encodes `{key, value, tag, deleted}` per entry (tombstones
@@ -155,26 +170,53 @@ serializes from the **faithful `_MapEntry` state** (the cache is now faithful
 because of the compound fix, but computing from `_computeState()` when cold is
 already the path). `_initialState` decodes back into `_MapEntry`s.
 
-**Format discriminator (S3):** legacy plain-map snapshots begin with a UVarint
-entry count (`map/handler.dart:262`), so a plain "version byte" could collide
-with a legacy `count`. The new format is prefixed with a **reserved marker byte
-`0xFF`** — not a valid single-byte UVarint value that a legacy count would
-produce for the small counts a first byte could be confused with, and
-unambiguous because legacy readers never wrote it. A stream **not** starting
-with `0xFF` is decoded as the legacy value-only format; entries from it get the
-**floor tag** (`isFloor:true`).
+**Format discriminator (S3 — corrected):** legacy plain-map snapshots begin with
+a UVarint entry count (`map/handler.dart:262`). A single reserved marker byte
+does **not** work: every byte value is a legal UVarint lead byte — e.g. `0xFF`
+is the lead byte of the varint for count 255 (`0xFF 0x01`), 383, 511, … — so a
+legacy 255-key snapshot would be misdetected. The one lead byte a **non-empty**
+legacy count can never produce is `0x00`: `UVarint.write(N)` yields a first byte
+of `0x00` only for `N == 0` (the empty map), which is then the **entire** blob
+(exactly one byte, no entries follow). So:
+
+- **New format** = `0x00` (marker) + one **version byte** + payload
+  (`{key,value,tag,deleted}` entries). Length is always ≥ 2.
+- **Decode rule:** an empty blob, or the exact 1-byte blob `[0x00]`, is a legacy
+  empty map. A blob whose first byte is `0x00` **and** length ≥ 2 is new format
+  (read the version byte, then entries). Any other first byte is a legacy
+  non-empty count; its entries get the **floor tag** (`isFloor:true`).
+
+(The OR-map snapshot uses the same `0x00`+version discriminator.)
 
 ### Floor tag (pinned — resolves Opus S2)
 Legacy-decoded entries (from a legacy snapshot or a tagless op) are marked
 `isFloor:true`. `_tagDominates` treats a floor entry as **strictly losing to any
 non-floor tag, including on ties** — so a legacy-baked value can never beat a
-real op, reproducing upstream's prior last-writer-by-arrival semantics (a later
-tail op always overwrote the seed). The concrete stored tag for a floor entry is
-`ORHandlerTag(HybridLogicalClock(l:0,c:0), PeerId.empty())`
-(`HybridLogicalClock` asserts `l,c >= 0` so `(0,0)` is the global-min HLC;
-`PeerId.empty()` = `''` sorts before every real UUID peer), but arbitration
-relies on the explicit `isFloor` flag, **not** on the tag value alone, so it is
-robust even against a real op injected at `physicalTime:0`.
+real op. The concrete stored tag is
+`ORHandlerTag(HybridLogicalClock(l:0,c:0), PeerId.empty())` (`(0,0)` is the
+global-min HLC; `PeerId.empty()` = `''` sorts before every real UUID peer), but
+arbitration relies on the explicit `isFloor` flag, **not** the tag value alone,
+so a real op always wins even against a real op injected at `physicalTime:0`.
+
+**Known limitation — floor-vs-floor (documented, not fixed).** Two *floor*
+entries (both `(0,0)`+empty, both `isFloor`) tie under `_tagDominates`, so the
+incoming one always loses and the winner is decided by bake/seed order. That
+order can differ between a snapshot-collapsed path and a full replay, so
+**concurrent same-key edits carried only by pre-fork (tagless) legacy data can
+diverge across a snapshot boundary.** This is inherent — order-independent
+arbitration is impossible without a real tag — and it is *not* the "later tail
+overwrites seed" behavior upstream had (which was itself order-dependent and
+non-convergent). Scope: only pre-fork legacy map data with genuine concurrent
+same-key writes; this is our fork and no such tagged-vs-tagless legacy snapshots
+exist in the wild, so the practical exposure is nil. Treated like the
+tombstone-growth cost below: acknowledged, not addressed.
+
+**`isFloor` is not persisted.** The snapshot serializes only
+`{key,value,tag,deleted}`, so a floor entry re-snapshots as a non-floor
+`(0,0)`+empty entry. This is behaviorally equivalent for all real ops (which
+always exceed `(0,0)`+empty), so a snapshot-of-a-snapshot is safe; the only
+effect is that the floor-vs-floor tie above is decided by the re-baked entry's
+position, consistent with the limitation already documented.
 
 ## OR-map: fold tagged snapshot-only entries into `_live`/`_all`
 
@@ -232,6 +274,11 @@ Standing constraint: lots of tests, since this is our fork.
      `value`, run `runInTransaction(() { set(k,v1); set(k,v2); })` (triggers
      `compound()`), snapshot, deliver a tail op with a tag between the folded
      op tags; assert snapshot+tail == full replay. (Guards B1.)
+  2b. **Transaction-scoped `delete`-then-`update` (and `insert; delete;
+     update`)** — the transaction's net value must equal full replay of the same
+     ops delivered separately, and must survive a snapshot round-trip. (Guards
+     the delete+update compound fold: `compound` returning `current` must yield
+     the `update`'s resurrected value, not a delete.)
   3. **Bare `update` on absent key, snapshot, then late lower-tag insert** —
      assert snapshot+tail == full replay (guards B2); and assert
      `update` on an absent key creates the entry (pins the new semantic).
