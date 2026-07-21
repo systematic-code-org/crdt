@@ -46,3 +46,25 @@ No `lib/` file outside the two nodes-getter edits changed. No path is silently d
 ## Regression fixes
 
 None required — Step 4 found zero regression-class failures.
+
+## C1 closed (2026-07-21)
+
+Implemented per `docs/superpowers/plans/2026-07-21-fugue-c1-commutative-ordering-reconciliation.md`, via `superpowers:gait-agent`-dispatched tasks, each independently verified (diff review + `dart test`/`dart analyze`/benchmark run outside the agent's sandbox) before committing:
+
+- Task 1 (`0a07190`): additive `FugueTree.allNodeIds` getter.
+- Task 2 (`8358df8`): the crux — sender-only sorted sibling ordering, ancestry-based `insert`, leftmost-descendant `findNextNode`, and Approach A's position-aware `_indexPredecessorFor` (including the `i == 0` front-left split) so the √n index stays consistent under non-append insertion. New `index_consistency_test.dart` pins the index/tree-walk invariant.
+- Task 3 (`49d6360`): faithful text-handler snapshot — whole-tree JSON via `FugueTree.toJson`/`fromJson`, counter seeded from `allNodeIds` (tombstones included). List handler's byte-format snapshot untouched.
+
+**Before → after:** the 286 C1-class failures from the Phase B triage (`reference_differential_test.dart` 279/300, `reference_conformance_test.dart` 3, `tier2_convergence_test.dart` 3, `pathb_commutativity_test.dart` 1) are now green.
+
+**Full suite:** `dart test` → 935 total, 932 passed, 3 failed. The 3 failures are exactly the deferred C2 gap (`test/map_fd_convergence_test.dart` — missing HLC guard on map/OR-map, `7a452b2`), unchanged from Phase B. `test/import_result_test.dart` (C3) remains excluded/not present. Zero regressions.
+
+**Analyze:** `dart analyze lib test` → 0 errors (92 pre-existing lint-only infos, unchanged in kind).
+
+**Perf non-regression:** `fugue_history_growth_benchmark.dart` avg-insert stays flat (~34–110µs, no growth trend) across 1k/3k/10k/50k prior-op checkpoints — confirms sorted sibling insertion is still `O(√n)`/op, not a regression to `O(n)`. The differential-suite tie-break flakiness the perf-results doc flagged pre-C1 did not reproduce across this run (ordering is now deterministic).
+
+**Sibling packages:** `dart analyze` on `crdt_lf_hive` and `crdt_socket_sync` directly (melos itself is misconfigured in this sandbox — stale `.fvm` SDK path, unrelated to this work) shows pre-existing `uri_does_not_exist` errors for unresolved external deps (`flutter`, `hive`, `provider`) — an environment/pub-get limitation (no network access to resolve these), not caused by C1: this work only touched `crdt_lf` internals plus one additive getter, no public API or pubspec changes.
+
+**Mergeability:** sender-only same-side sibling ordering (never `(replicaID, counter)`) is canonical Fugue (arXiv:2305.00583) — this fix is upstreamable as-is.
+
+C1 is closed. Remaining known gaps: C2 (map/OR-map HLC guard, 3 tests) and C3 (`ImportResult`, deferred/excluded) — both out of scope here.
