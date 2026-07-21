@@ -33,7 +33,7 @@ Wire-format only. The handler keeps ignoring the tag after this task, so the exi
 - Produces: `_MapInsertOperation<T>` / `_MapUpdateOperation<T>` / `_MapDeleteOperation<T>` each expose `final ORHandlerTag tag`. `fromHandler` gains `required ORHandlerTag tag`. `fromBodyBytes` reads the tag if 24 trailing bytes remain, else assigns the floor tag.
 - Consumes (Task 2): the embedded `operation.tag`.
 
-- [ ] **Step 1: Add imports and the floor tag to `handler.dart`**
+- [x] **Step 1: Add imports and the floor tag to `handler.dart`**
 
 At the top of `lib/src/handler/map/handler.dart` add the hlc import (crdt_lf.dart already re-exports `ORHandlerTag`, `PeerId`; add hlc_dart for `HybridLogicalClock`):
 
@@ -70,7 +70,7 @@ ORHandlerTag _tag() {
 }
 ```
 
-- [ ] **Step 2: Thread the tag through the three `set`/`delete`/`update` call sites**
+- [x] **Step 2: Thread the tag through the three `set`/`delete`/`update` call sites**
 
 In `handler.dart`, update the three mutators to pass a tag:
 
@@ -105,7 +105,7 @@ void update(String key, T value) {
 }
 ```
 
-- [ ] **Step 3: Add the tag field + codec to all three operations**
+- [x] **Step 3: Add the tag field + codec to all three operations**
 
 In `lib/src/handler/map/operation.dart`, for **each** of `_MapInsertOperation`, `_MapUpdateOperation`, `_MapDeleteOperation`:
 
@@ -228,7 +228,7 @@ ORHandlerTag _readTagOrFloor(Uint8List body, int offset) {
 
 (`_readTagOrFloor` references `CRDTMapHandler._floorTag`, which is not generic — it is a `static final` on the generic class; reference it as `CRDTMapHandler._floorTag` without a type argument, which Dart resolves against the raw type. If the analyzer objects, hoist `_floorTag` to a top-level `final _mapFloorTag = ...` in `handler.dart` and reference that instead.)
 
-- [ ] **Step 4: Write the op round-trip test**
+- [x] **Step 4: Write the op round-trip test**
 
 Create `test/handler/map/operation_tag_test.dart`:
 
@@ -275,12 +275,12 @@ void main() {
 }
 ```
 
-- [ ] **Step 5: Run Task 1 tests + existing map suite**
+- [x] **Step 5: Run Task 1 tests + existing map suite**
 
 Run: `dart test test/handler/map/operation_tag_test.dart test/handler/map/handler_test.dart`
 Expected: PASS (existing behavior unchanged; handler still ignores the tag). If `handler_test.dart` fails, the tag threading broke an existing path — fix before proceeding.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add lib/src/handler/map/operation.dart lib/src/handler/map/handler.dart test/handler/map/operation_tag_test.dart
@@ -303,7 +303,7 @@ The core of the fix. Replaces the plain map's `Map<String,T>` internal state wit
 - Consumes: `operation.tag` (Task 1); `_floorTag`, `_isFloorTag`, `_tag()` (Task 1).
 - Produces: `CRDTMapHandler<T> extends Handler<Map<String, _MapEntry<T>>>`; `value` still returns `Map<String, T>`.
 
-- [ ] **Step 1: Change the class's cached-state type and add `_MapEntry`**
+- [x] **Step 1: Change the class's cached-state type and add `_MapEntry`**
 
 Change the class declaration:
 
@@ -334,7 +334,7 @@ class _MapEntry<T> {
 }
 ```
 
-- [ ] **Step 2: Add the arbitration helper**
+- [x] **Step 2: Add the arbitration helper**
 
 Add to `CRDTMapHandler`:
 
@@ -350,7 +350,7 @@ bool _dominates(ORHandlerTag tag, bool incomingIsFloor, _MapEntry<T> entry) {
 }
 ```
 
-- [ ] **Step 3: Replace apply with the commutative tagged writes**
+- [x] **Step 3: Replace apply with the commutative tagged writes**
 
 Replace `_applyOperationToMap`, `_mapInsert`, `_mapDelete`, `_mapUpdate` with a single tag-guarded applier over `_MapEntry`:
 
@@ -412,7 +412,7 @@ void _applyOperationToMap(
 }
 ```
 
-- [ ] **Step 4: Rewrite `value`, `_computeState`, `incrementCachedState`**
+- [x] **Step 4: Rewrite `value`, `_computeState`, `incrementCachedState`**
 
 ```dart
 Map<String, T> get value {
@@ -458,7 +458,7 @@ Map<String, _MapEntry<T>>? incrementCachedState({
 
 Note: `value` now returns a freshly projected map each call. If a test relies on `value` identity, it must not; the public contract is "read-only snapshot of current entries". (Existing `handler_test.dart` compares by `equals`, not identity.)
 
-- [ ] **Step 5: Rewrite `compound` to return `current` (per spec B1 fix)**
+- [x] **Step 5: Rewrite `compound` to return `current` (per spec B1 fix)**
 
 ```dart
 @override
@@ -478,7 +478,7 @@ Operation? compound(Operation accumulator, Operation current) {
 
 Keep the existing `_keyOf` helper unchanged. Delete the old kind-folding branches.
 
-- [ ] **Step 5b: Rewrite the three existing `handler_test.dart` assertions that pin the OLD semantics**
+- [x] **Step 5b: Rewrite the three existing `handler_test.dart` assertions that pin the OLD semantics**
 
 The new `update`-creates-on-absent and `compound`-returns-`current` behavior is
 deliberate (see spec). Three assertions in `test/handler/map/handler_test.dart`
@@ -533,7 +533,7 @@ Sonnet review):
    `delete + delete -> absent` tests are unchanged: their `current` op is a
    delete/set that already matches the new behavior.)
 
-- [ ] **Step 5c: Fix the `nested_time_travel_test.dart` compile break**
+- [x] **Step 5c: Fix the `nested_time_travel_test.dart` compile break**
 
 Switching the class's supertype to `Handler<Map<String, _MapEntry<T>>>` changes
 the inherited `Handler<T>` of the subclass `CRDTMapRefHandler`, so an explicit
@@ -552,7 +552,7 @@ Run: `dart analyze lib test` — expected: zero `error`-level issues. If any oth
 call site names the map handler's state type explicitly, apply the same
 drop-the-type-args fix (grep `getHandler<.*Map`).
 
-- [ ] **Step 6: Rewrite `getSnapshotState` and `_initialState` (faithful, `0x00`-versioned)**
+- [x] **Step 6: Rewrite `getSnapshotState` and `_initialState` (faithful, `0x00`-versioned)**
 
 ```dart
 static const int _snapshotMarker = 0x00;
@@ -671,7 +671,7 @@ Map<String, _MapEntry<T>> _decodeLegacySnapshot(Uint8List snapshot) {
 }
 ```
 
-- [ ] **Step 7: Write the tagged-state tests**
+- [x] **Step 7: Write the tagged-state tests**
 
 Create `test/handler/map/tagged_state_test.dart` covering spec tests 1, 2b, 3, 4, 5, 6 (warm-cache single write + snapshot + earlier tail; warm-cache same-key transaction; bare update-on-absent then late lower-tag insert + update-creates-on-absent assertion; tombstone survives round-trip; update-over-tombstone resurrect/no-resurrect; legacy value-only snapshot converges). Use the tick-loop clock-advance pattern from `test/map_fd_convergence_test.dart` (peer id `99999999-9999-4999-8999-999999999999`) to make "A dominates B" deterministic. Example for the warm-cache same-key transaction case (2b):
 
@@ -773,12 +773,12 @@ construct the `Snapshot` object directly using its public constructor with a
 `{'m': legacyBlob}` handler-state map — inspect `lib/src/snapshot/…` for the
 exact constructor and mirror an existing `importSnapshot` test's construction.
 
-- [ ] **Step 8: Run the map acceptance + new tests**
+- [x] **Step 8: Run the map acceptance + new tests**
 
 Run: `dart test test/map_fd_convergence_test.dart test/handler/map/tagged_state_test.dart test/handler/map/handler_test.dart test/handler/map/operation_tag_test.dart`
 Expected: the two `CRDTMapHandler` cases in `map_fd_convergence_test.dart` (set-vs-set, delete-vs-insert) PASS; all new tests PASS; `handler_test.dart` PASS **with the Step 5b assertion rewrites applied**. (The OR-map case in `map_fd_convergence_test.dart` still fails — fixed in Task 3.)
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add lib/src/handler/map/handler.dart \
@@ -800,7 +800,7 @@ git commit -m "feat(map): commutative tag-max state + faithful tagged snapshot (
 - Consumes: existing `ORHandlerTag`, `ORMapEntry`, `ORMapState`.
 - Produces: OR-map snapshots serialize `{key, value, tag}`; tagged snapshot entries seed `_live`/`_all`; `_snapshotOnly` retained only for legacy tagless entries.
 
-- [ ] **Step 1: Version the OR-map snapshot with the winning tag**
+- [x] **Step 1: Version the OR-map snapshot with the winning tag**
 
 Replace `getSnapshotState` to emit the `0x00`+version format with each live key's winning tag. `state._state` **includes legacy `_snapshotOnly` keys** (which have no live tag), so the winning-tag helper must fall back to the floor tag for them — otherwise `best!.tag` null-crashes (empirically hit by the Sonnet review on a legacy re-snapshot). Add a reserved floor peer/tag to `CRDTORMapHandler` (same reserved UUID as the plain map):
 
@@ -862,7 +862,7 @@ into `_live`/`_all` with the floor tag, so on the next round it is a normal (if
 always-losing) entry — no more `_snapshotOnly` special path after one snapshot
 cycle.
 
-- [ ] **Step 2: Seed tagged snapshot entries into `_live`/`_all` (not `_snapshotOnly`)**
+- [x] **Step 2: Seed tagged snapshot entries into `_live`/`_all` (not `_snapshotOnly`)**
 
 Rewrite the snapshot-seeding block in `_computeState` to branch on the format marker. New format → seed a real `ORMapEntry` into both `_all` and `_live`. Legacy format → keep the current `_snapshotOnly` behavior.
 
@@ -910,11 +910,11 @@ void _seedTaggedSnapshot(ORMapState<K, V> state, Uint8List snap) {
 
 Move the existing value-only decode loop into `_seedLegacySnapshot(state, snap)` (unchanged behavior — seeds `state._snapshotOnly`).
 
-- [ ] **Step 3: Confirm `_tagStatePut` no longer clobbers a tagged snapshot entry**
+- [x] **Step 3: Confirm `_tagStatePut` no longer clobbers a tagged snapshot entry**
 
 The line `state._snapshotOnly.remove(key)` (`or_map/handler.dart:228`) now only affects **legacy** snapshot-only entries (tagged entries live in `_live`/`_all`), so a tagged snapshot entry is arbitrated by tag-max in `_state`, not discarded. No change needed to `_tagStatePut` beyond confirming a tagged snapshot entry and a concurrent put both sit in `_live[key]` and the max tag wins. Add an inline comment noting `_snapshotOnly` is legacy-only.
 
-- [ ] **Step 4: Write the OR-map tests**
+- [x] **Step 4: Write the OR-map tests**
 
 Create `test/handler/or_map/tagged_snapshot_test.dart` with spec OR-map tests 1–4:
 1. snapshot-only entry retains tag; lower-tag tail put loses (this is the `map_fd_convergence_test.dart` OR-map case shape — assert `mapRecon.value == mapGround.value` and winner is the higher-tag put).
@@ -975,12 +975,12 @@ test('legacy OR-map snapshot-only entry: override, remove, and re-snapshot', () 
 (Reuse the same `_snapshotWithHandlerState` construction as the plain-map legacy
 test in Task 2 Step 7.)
 
-- [ ] **Step 5: Run OR-map acceptance + new tests**
+- [x] **Step 5: Run OR-map acceptance + new tests**
 
 Run: `dart test test/map_fd_convergence_test.dart test/handler/or_map/tagged_snapshot_test.dart test/handler/or_map/handler_test.dart`
 Expected: all three cases in `map_fd_convergence_test.dart` PASS (including OR-map); new tests PASS; existing OR-map suite PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add lib/src/handler/or_map/handler.dart test/handler/or_map/tagged_snapshot_test.dart
@@ -994,28 +994,28 @@ git commit -m "feat(or-map): tag snapshot entries + fold into live/all so remove
 **Files:**
 - Modify: `docs/superpowers/plans/2026-07-20-phase-b-triage.md` (mark C2 closed)
 
-- [ ] **Step 1: Full suite**
+- [x] **Step 1: Full suite**
 
 Run: `dart test`
 Expected: the 3 previously-red `map_fd_convergence_test.dart` cases now PASS. Only C3 (`test/import_result_test.dart`, still excluded) remains outstanding. Compare the failure set to the Phase-B triage baseline; there must be **zero** new failures. If any unrelated test regressed, triage before proceeding.
 
-- [ ] **Step 2: Analyze (this package + siblings)**
+- [x] **Step 2: Analyze (this package + siblings)**
 
 Run: `dart analyze lib test`
 Expected: zero `error`-level issues (pre-existing lint infos unchanged).
 Run: `melos exec --scope="crdt_socket_*" -- dart analyze` and analyze the examples.
 Expected: clean — the map op wire-format change must not break dependents.
 
-- [ ] **Step 3: Determinism (F-D file 15×)**
+- [x] **Step 3: Determinism (F-D file 15×)**
 
 Run: `for i in $(seq 1 15); do dart test test/map_fd_convergence_test.dart || echo "FLAKE run $i"; done`
 Expected: 15/15 PASS, no `FLAKE` lines.
 
-- [ ] **Step 4: Update the triage doc**
+- [x] **Step 4: Update the triage doc**
 
 In `docs/superpowers/plans/2026-07-20-phase-b-triage.md`, mark the C2 cluster (3 `map_fd_convergence_test.dart` failures) as **closed** by this plan, leaving only C3.
 
-- [ ] **Step 5: Commit + tag**
+- [x] **Step 5: Commit + tag**
 
 ```bash
 git add docs/superpowers/plans/2026-07-20-phase-b-triage.md

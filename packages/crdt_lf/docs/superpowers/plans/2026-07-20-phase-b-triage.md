@@ -68,3 +68,23 @@ Implemented per `docs/superpowers/plans/2026-07-21-fugue-c1-commutative-ordering
 **Mergeability:** sender-only same-side sibling ordering (never `(replicaID, counter)`) is canonical Fugue (arXiv:2305.00583) — this fix is upstreamable as-is.
 
 C1 is closed. Remaining known gaps: C2 (map/OR-map HLC guard, 3 tests) and C3 (`ImportResult`, deferred/excluded) — both out of scope here.
+
+## C2 closed (2026-07-21)
+
+Implemented per `docs/superpowers/plans/2026-07-21-c2-hlc-guarded-map-snapshot.md`, via `superpowers:gait-agent`-dispatched tasks, each independently verified (diff review + `dart test`/`dart analyze` run outside the agent's sandbox, since the sandbox cannot reach the sibling `hlc_dart` path dependency) before committing:
+
+- Task 1 (`fd224f7`): embedded an `ORHandlerTag` (HLC + peerId) in every plain-map operation's wire format, with a floor-tag fallback for legacy (tagless) bodies. Handler still ignored the tag after this task — wire format only.
+- Task 2 (`527990c`): the crux — replaced the plain map's `Map<String,T>` state with `Map<String,_MapEntry<T>>`, arbitrating every insert/update/delete by commutative tag-max instead of arrival order. `compound()` now returns `current` under the commutative rule. `getSnapshotState`/`_initialState` bake the winning tag into a `0x00`-versioned faithful snapshot, with legacy (tagless) snapshots decoding to floor-tagged entries. Rewrote 3 `handler_test.dart` assertions that pinned the old semantics (`update` now creates on absent; `delete`+`update` now resurrects, since `update` is a tagged write) and fixed a `nested_time_travel_test.dart` compile break caused by the handler's new state type parameter.
+- Task 3 (`63dc7a2`): OR-map — versioned `getSnapshotState` with each live key's winning tag, folding tagged snapshot entries into the normal `_live`/`_all` representation (instead of the tagless `_snapshotOnly` path) so both arbitration and `remove()` work through one path. Legacy tagless snapshots still decode into `_snapshotOnly`, with a floor-tag fallback in `_winningTagFor` guarding against a null-crash when re-snapshotting a legacy-only key.
+
+**Before → after:** the 3 C2-class failures from the Phase B triage (`test/map_fd_convergence_test.dart` — both `CRDTMapHandler` cases plus the `CRDTORMapHandler` case) are now green.
+
+**Full suite:** `dart test` → 951 total, 951 passed, 0 failed. `test/import_result_test.dart` (C3) remains excluded/not present. Zero regressions.
+
+**Analyze:** `dart analyze lib test` → 0 errors (same pre-existing lint-only infos as before, plus one expected `inference_failure_on_function_invocation` warning on the `nested_time_travel_test.dart` `getHandler` call, documented in the C2 plan as an accepted consequence of the private `_MapEntry` state type).
+
+**Determinism:** `test/map_fd_convergence_test.dart` run 15× in isolation — 15/15 pass, no flakes.
+
+**Sibling packages:** `crdt_socket_sync` `lib`/`test` analyze clean (0 errors/warnings) after resolving its previously-ungenerated `.dart_tool/package_config.json` via `dart pub get`; its Flutter-dependent `client_example/` still shows the same pre-existing `uri_does_not_exist` errors noted under C1 (no network access to resolve `flutter`/`provider`/`shared_preferences`), unrelated to this work. `crdt_lf/example` analyzes clean.
+
+C1 and C2 are closed. Remaining known gap: C3 (`ImportResult`, deferred/excluded) — out of scope here.
