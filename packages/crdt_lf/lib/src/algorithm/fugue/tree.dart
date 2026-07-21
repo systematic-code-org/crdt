@@ -82,6 +82,11 @@ class FugueTree<T> {
     return _traverse(_rootID, (node) => node);
   }
 
+  /// All node IDs in the tree, including deleted (tombstoned) nodes and the
+  /// null root id. Used to seed the per-peer element counter from the full
+  /// history so a pruned tombstone's id is never re-minted.
+  Iterable<FugueElementID> get allNodeIds => _nodes.keys;
+
   /// Traverses the tree starting from the specified node
   ///
   /// Visits recursively the left children,
