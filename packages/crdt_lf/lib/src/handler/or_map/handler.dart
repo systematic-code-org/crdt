@@ -47,6 +47,27 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
   final ValueCodec<K> _keyCodec;
   final ValueCodec<V> _valueCodec;
 
+  /// Reserved, serializable floor peer for legacy (tagless) snapshot-only
+  /// entries. A valid v4 UUID with an all-zero node, so `toUint8List()` works
+  /// (unlike `PeerId.empty()`, which throws) and its string sorts before every
+  /// generated peer.
+  static final PeerId _floorPeer =
+      PeerId.parse('00000000-0000-4000-8000-000000000000');
+
+  /// Floor tag: strictly loses to any real tag. `(0,0)` is the global-minimum
+  /// HLC. Used as the winning-tag fallback for legacy `_snapshotOnly` keys
+  /// so `getSnapshotState` never null-crashes on them.
+  static final ORHandlerTag _floorTag = ORHandlerTag(
+    hlc: HybridLogicalClock.initialize(),
+    peerId: _floorPeer,
+  );
+
+  /// Snapshot format marker (new tagged format).
+  static const int _snapshotMarker = 0x00;
+
+  /// Snapshot format version.
+  static const int _snapshotVersion = 0x01;
+
   @override
   String get id => _id;
 
@@ -122,21 +143,105 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
   Iterable<MapEntry<K, V>> get entries => value.entries;
 
   /// Returns the current state for snapshotting as a binary blob.
+  ///
+  /// New tagged format: `0x00` marker + `0x01` version + payload, where
+  /// payload is `UVarint count` followed by `(UVarint keyLen, key,
+  /// UVarint valLen, value, 24-byte ORHandlerTag)` tuples. Each entry's
+  /// tag is the winning (max) tag among the live entries for that key.
+  /// Legacy format (no `0x00` marker) is still decoded by
+  /// [_seedLegacySnapshot] but is not produced by this encoder.
   @override
   Uint8List getSnapshotState() {
-    final out = BytesBuilder(copy: false);
-    final entries = value;
-    UVarint.write(entries.length, out);
-    for (final entry in entries.entries) {
+    final state = _cachedOrComputedState();
+    final out = BytesBuilder(copy: false)
+      ..addByte(_snapshotMarker)
+      ..addByte(_snapshotVersion);
+    final live = state._state; // Map<K,V> of live keys (post-arbitration)
+    UVarint.write(live.length, out);
+    for (final entry in live.entries) {
+      final tag = state._winningTagFor(entry.key, _floorTag);
       final keyBytes = _keyCodec.encode(entry.key);
       UVarint.write(keyBytes.length, out);
       out.add(keyBytes);
 
       final valueBytes = _valueCodec.encode(entry.value);
       UVarint.write(valueBytes.length, out);
-      out.add(valueBytes);
+      out
+        ..add(valueBytes)
+        ..add(tag.peerId.toUint8List())
+        ..add(tag.hlc.toUint8List());
     }
     return out.toBytes();
+  }
+
+  /// Seeds an [ORMapState] from a new-format (tagged) snapshot blob.
+  ///
+  /// Each decoded entry is folded into both [_all] and [_live] as a real
+  /// [ORMapEntry], so a later `put`/`remove` arbitrates against it like any
+  /// other live entry — no `_snapshotOnly` special path after one cycle.
+  void _seedTaggedSnapshot(ORMapState<K, V> state, Uint8List snap) {
+    var offset = 2; // skip marker + version
+    final countRec = UVarint.read(snap, offset: offset);
+    offset = countRec.nextOffset;
+    for (var i = 0; i < countRec.value; i += 1) {
+      final keyLenRec = UVarint.read(snap, offset: offset);
+      offset = keyLenRec.nextOffset;
+      final keyEnd = offset + keyLenRec.value;
+      final key = _keyCodec.decode(
+        Uint8List.sublistView(snap, offset, keyEnd),
+      );
+      offset = keyEnd;
+
+      final valLenRec = UVarint.read(snap, offset: offset);
+      offset = valLenRec.nextOffset;
+      final valEnd = offset + valLenRec.value;
+      final value = _valueCodec.decode(
+        Uint8List.sublistView(snap, offset, valEnd),
+      );
+      offset = valEnd;
+
+      final peerId = PeerId.fromUint8List(snap, offset: offset);
+      final hlc = HybridLogicalClock.fromUint8List(
+        snap,
+        offset: offset + 16,
+      );
+      offset += 24;
+      final entry = ORMapEntry<V>(
+        value: value,
+        tag: ORHandlerTag(peerId: peerId, hlc: hlc),
+      );
+
+      state._all.putIfAbsent(key, () => <ORMapEntry<V>>{}).add(entry);
+      state._live.putIfAbsent(key, () => <ORMapEntry<V>>{}).add(entry);
+    }
+  }
+
+  /// Legacy tagless snapshot seed: decode `UVarint count` + `(key, value)`
+  /// tuples and place them in [ORMapState._snapshotOnly]. Only used for
+  /// blobs whose first byte is NOT 0x00; the new tagged format always
+  /// seeds via [_seedTaggedSnapshot] instead. `_snapshotOnly` is therefore
+  /// legacy-only (post-2026-07-21 OR-map snapshots always carry tags).
+  void _seedLegacySnapshot(ORMapState<K, V> state, Uint8List snap) {
+    var offset = 0;
+    final countRec = UVarint.read(snap, offset: offset);
+    offset = countRec.nextOffset;
+    for (var i = 0; i < countRec.value; i += 1) {
+      final keyLenRec = UVarint.read(snap, offset: offset);
+      offset = keyLenRec.nextOffset;
+      final keyEnd = offset + keyLenRec.value;
+      final key = _keyCodec.decode(
+        Uint8List.sublistView(snap, offset, keyEnd),
+      );
+      offset = keyEnd;
+
+      final valLenRec = UVarint.read(snap, offset: offset);
+      offset = valLenRec.nextOffset;
+      final valEnd = offset + valLenRec.value;
+      state._snapshotOnly[key] = _valueCodec.decode(
+        Uint8List.sublistView(snap, offset, valEnd),
+      );
+      offset = valEnd;
+    }
   }
 
   /// Computes the tag state by replaying the history.
@@ -150,31 +255,15 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
 
     final snap = lastSnapshot();
 
-    // Seed from snapshot:
-    // If a prior snapshot contained key-value pairs for this handler,
-    // we treat them as present without tags (snapshot-only) until changes
-    // say otherwise. The snapshot is a length-prefixed sequence of
-    // (key, value) pairs encoded via [_keyCodec] and [_valueCodec].
-    if (snap != null) {
-      var offset = 0;
-      final countRec = UVarint.read(snap, offset: offset);
-      offset = countRec.nextOffset;
-      for (var i = 0; i < countRec.value; i += 1) {
-        final keyLenRec = UVarint.read(snap, offset: offset);
-        offset = keyLenRec.nextOffset;
-        final keyEnd = offset + keyLenRec.value;
-        final key = _keyCodec.decode(
-          Uint8List.sublistView(snap, offset, keyEnd),
-        );
-        offset = keyEnd;
-
-        final valLenRec = UVarint.read(snap, offset: offset);
-        offset = valLenRec.nextOffset;
-        final valEnd = offset + valLenRec.value;
-        state._snapshotOnly[key] = _valueCodec.decode(
-          Uint8List.sublistView(snap, offset, valEnd),
-        );
-        offset = valEnd;
+    // Seed from snapshot, dispatching on the format marker.
+    // New format (0x00 + 0x01 + tagged payload) folds each entry into the
+    // normal _live/_all representation; legacy format (no 0x00 prefix, no
+    // tags) falls through to _snapshotOnly via _seedLegacySnapshot.
+    if (snap != null && snap.isNotEmpty) {
+      if (snap[0] == _snapshotMarker && snap.length >= 2) {
+        _seedTaggedSnapshot(state, snap);
+      } else {
+        _seedLegacySnapshot(state, snap);
       }
     }
 
@@ -224,7 +313,9 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
       state._live.putIfAbsent(key, () => <ORMapEntry<V>>{}).add(entry);
     }
 
-    // A concrete put overrides snapshot-only presence for this key
+    // A concrete put also clears any legacy tagless snapshot-only entry for
+    // this key; tagged snapshot entries already live in _live/_all and are
+    // arbitrated by tag-max against this put.
     state._snapshotOnly.remove(key);
   }
 
@@ -234,7 +325,8 @@ class CRDTORMapHandler<K, V> extends Handler<ORMapState<K, V>> {
   }) {
     final key = operation.key;
 
-    // Remove-all semantics: remove snapshot-only presence for this key
+    // Remove-all semantics: remove snapshot-only presence for this key.
+    // `_snapshotOnly` is legacy-only (tagged snapshots fold into _live/_all).
     if (operation.removeAll) {
       state._snapshotOnly.remove(key);
     }
@@ -279,7 +371,8 @@ class ORMapState<K, V> {
   /// - [_all]: all entries ever observed per key
   /// (useful for computing default removals)
   /// - [_snapshotOnly]: key-value pairs seeded from snapshot
-  /// without any concrete put tags yet
+  /// without any concrete put tags yet (legacy-only after the C2 fix:
+  /// tagged snapshots fold into [_live]/[_all] instead)
   /// - [_tombstones]: set of tomb-stoned tags observed
   /// so far while replaying history.
   /// - [_state]: the current state of the OR-Map
@@ -302,13 +395,34 @@ class ORMapState<K, V> {
     return allForKey.map((entry) => entry.tag).toSet();
   }
 
+  /// The winning (max) tag among the live entries for [key], or [floor] when
+  /// [key] has no live tagged entry (a legacy tagless `_snapshotOnly` key).
+  ///
+  /// Used by `getSnapshotState` so a legacy snapshot-only key never causes
+  /// a null dereference on the encoder's tag reads; the legacy key is
+  /// re-emitted with the floor tag, which any real put (and any
+  /// subsequent re-snapshot) will dominate.
+  ORHandlerTag _winningTagFor(K key, ORHandlerTag floor) {
+    ORMapEntry<V>? best;
+    final entries = _live[key];
+    if (entries != null) {
+      for (final e in entries) {
+        if (best == null || e.tag.compareTo(best.tag) > 0) {
+          best = e;
+        }
+      }
+    }
+    return best?.tag ?? floor;
+  }
+
   /// The live entries per key
   final Map<K, Set<ORMapEntry<V>>> _live;
 
   /// All entries per key
   final Map<K, Set<ORMapEntry<V>>> _all;
 
-  /// Snapshot-only key-value pairs
+  /// Snapshot-only key-value pairs (legacy tagless snapshots only; tagged
+  /// snapshots seed [_live]/[_all] directly via `_seedTaggedSnapshot`).
   final Map<K, V> _snapshotOnly;
 
   /// The tombstones
@@ -319,7 +433,7 @@ class ORMapState<K, V> {
   /// highest tag (by HLC, then PeerId) for deterministic conflict resolution.
   Map<K, V> get _state {
     final result = <K, V>{}
-      // Add snapshot-only entries
+      // Add snapshot-only entries (legacy tagless snapshots only)
       ..addAll(_snapshotOnly);
 
     // Override with live entries
