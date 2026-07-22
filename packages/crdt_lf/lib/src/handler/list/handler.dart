@@ -14,6 +14,18 @@ part 'operation.dart';
 /// Process operations in clock order.
 /// Interleaving is handled just using the HLC.
 ///
+/// ## ⚠️ Snapshots are not concurrency-safe
+/// This handler bakes only the flat element values into its snapshot. Because
+/// its operations are **index-anchored** (an index is only meaningful relative
+/// to the lower-HLC prefix), a snapshot cannot faithfully fold a
+/// later-arriving *concurrent* operation whose HLC sorts before an operation
+/// already baked into the snapshot: `snapshot + tail` can then diverge from a
+/// full replay of the same change set. For collaborative lists edited
+/// concurrently across replicas, use [CRDTFugueListHandler], whose
+/// element-ID-anchored operations fold onto its snapshot order-independently.
+/// This lightweight handler is intended for single-writer or
+/// non-snapshotted use.
+///
 /// ## Example
 /// ```dart
 /// final doc = CRDTDocument();
