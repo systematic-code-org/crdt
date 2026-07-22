@@ -434,11 +434,11 @@ void main() {
 
         // sync changes (partial: doc2 does not have changes from doc3)
         // 1 -> 2
-        expect(doc2.importChanges(doc1.exportChanges()), equals(1));
+        expect(doc2.importChanges(doc1.exportChanges()).appliedCount, equals(1));
         // 2 -> 3
-        expect(doc3.importChanges(doc2.exportChanges()), equals(2));
+        expect(doc3.importChanges(doc2.exportChanges()).appliedCount, equals(2));
         // 3 -> 1
-        expect(doc1.importChanges(doc3.exportChanges()), equals(2));
+        expect(doc1.importChanges(doc3.exportChanges()).appliedCount, equals(2));
 
         // check convergence
         expect(text1.value.length, 3);
@@ -459,9 +459,9 @@ void main() {
         var changes2 = doc2.exportChanges();
         var changes3 = doc3.exportChanges();
 
-        expect(doc1.importChanges([...changes2, ...changes3]), equals(2));
-        expect(doc2.importChanges([...changes1, ...changes3]), equals(3));
-        expect(doc3.importChanges([...changes1, ...changes2]), equals(2));
+        expect(doc1.importChanges([...changes2, ...changes3]).appliedCount, equals(2));
+        expect(doc2.importChanges([...changes1, ...changes3]).appliedCount, equals(3));
+        expect(doc3.importChanges([...changes1, ...changes2]).appliedCount, equals(2));
 
         expect(text1.value, equals(text2.value));
         expect(text1.value, equals(text3.value));
@@ -500,9 +500,9 @@ void main() {
         expect(changes2, isNotEmpty);
         expect(changes3, isNotEmpty);
 
-        expect(doc1.importChanges([...changes2, ...changes3]), equals(2));
-        expect(doc2.importChanges([...changes1, ...changes3]), equals(1));
-        expect(doc3.importChanges([...changes1, ...changes2]), equals(1));
+        expect(doc1.importChanges([...changes2, ...changes3]).appliedCount, equals(2));
+        expect(doc2.importChanges([...changes1, ...changes3]).appliedCount, equals(1));
+        expect(doc3.importChanges([...changes1, ...changes2]).appliedCount, equals(1));
 
         // Final convergence check
         expect(text1.value, equals(text2.value));
@@ -841,7 +841,7 @@ void main() {
         expect(text1.value, 'AB');
 
         // Sync doc1 -> doc2
-        expect(doc2.importChanges(doc1.exportChanges()), greaterThan(0));
+        expect(doc2.importChanges(doc1.exportChanges()).appliedCount, greaterThan(0));
         expect(text2.value, 'AB');
 
         // Doc1 appends 'CD' locally after the sync
@@ -856,8 +856,8 @@ void main() {
         final ch1 = doc1.exportChanges();
         final ch2 = doc2.exportChanges();
 
-        expect(doc1.importChanges(ch2), greaterThan(0));
-        expect(doc2.importChanges(ch1), greaterThan(0));
+        expect(doc1.importChanges(ch2).appliedCount, greaterThan(0));
+        expect(doc2.importChanges(ch1).appliedCount, greaterThan(0));
 
         // Both documents should converge and not interleave 'X' with 'CD'
         expect(text1.value, equals(text2.value));
