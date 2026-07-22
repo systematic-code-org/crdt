@@ -1,40 +1,60 @@
-import 'dart:typed_data';
 import 'package:crdt_lf/crdt_lf.dart';
-import 'package:hlc_dart/hlc_dart.dart';
 import 'package:test/test.dart';
 
 void main() {
-  group('map operation embeds ORHandlerTag', () {
-    test('insert op round-trips its tag through toBytes/fromBytes', () {
-      final doc = CRDTDocument(
+  group('CRDTMapHandler embeds an ORHandlerTag in every operation', () {
+    test('a put value survives an export -> import round-trip', () {
+      // Confirms the tagged operation body (key + value + 24-byte tag) decodes
+      // end-to-end: if the tag bytes corrupted the layout, the value would not
+      // survive re-decoding on a fresh replica.
+      final source = CRDTDocument(
         peerId: PeerId.parse('45ee6b65-b393-40b7-9755-8b66dc7d0518'),
       );
-      final map = CRDTMapHandler<String>(doc, 'm')..set('k', 'v');
-      // The registered change carries the operation bytes.
-      final changes = doc.exportChanges().toList();
-      expect(changes, isNotEmpty);
-      // Re-decode on a second handler and confirm the tag survives.
-      final doc2 = CRDTDocument(
+      CRDTMapHandler<String>(source, 'm').set('k', 'v');
+
+      final replica = CRDTDocument(
         peerId: PeerId.parse('a90dfced-cbf0-4a49-9c64-f5b7b62fdc18'),
       );
-      final map2 = CRDTMapHandler<String>(doc2, 'm');
-      doc2.importChanges(changes);
-      expect(map2.value['k'], 'v');
+      final replicaMap = CRDTMapHandler<String>(replica, 'm');
+      replica.importChanges(source.exportChanges());
+
+      expect(replicaMap.value['k'], 'v');
     });
 
-    test('legacy op body (no trailing tag bytes) decodes to a value', () {
-      // Simulate a pre-tag body: key only, no 24-byte tag. Build the bytes
-      // the way the old encoder did (keyLen+key, valLen+value) and confirm
-      // the factory tolerates the missing tag by falling back to the floor.
-      final doc = CRDTDocument(
-        peerId: PeerId.parse('45ee6b65-b393-40b7-9755-8b66dc7d0518'),
+    test('the embedded tag, not import order, decides the winner', () {
+      // Two replicas put different values to the same key concurrently. The
+      // embedded tag (HLC, then peerId) — not the order changes happen to be
+      // imported — must decide the surviving value, so both import orders
+      // converge to the same result. No snapshot is involved here; this
+      // isolates the operation-level arbitration from the snapshot path.
+      final peerA = PeerId.parse('ffffffff-ffff-4fff-8fff-ffffffffffff');
+      final peerB = PeerId.parse('11111111-1111-4111-8111-111111111111');
+
+      final a = CRDTDocument(peerId: peerA);
+      CRDTMapHandler<String>(a, 'm').set('k', 'A');
+      final changesA = a.exportChanges();
+
+      final b = CRDTDocument(peerId: peerB);
+      CRDTMapHandler<String>(b, 'm').set('k', 'B');
+      final changesB = b.exportChanges();
+
+      final r1 = CRDTDocument(
+        peerId: PeerId.parse('22222222-2222-4222-8222-222222222222'),
       );
-      final map = CRDTMapHandler<String>(doc, 'm')..set('k', 'v');
-      // A real op (with tag) still decodes; the floor-fallback path is
-      // exercised by the legacy-snapshot test in Task 2. This test asserts
-      // the tagged encoder produced a longer body than a bare key+value.
-      final change = doc.exportChanges().first;
-      expect(change.payloadBytes().length, greaterThan(0));
+      final m1 = CRDTMapHandler<String>(r1, 'm');
+      r1
+        ..importChanges(changesA)
+        ..importChanges(changesB);
+
+      final r2 = CRDTDocument(
+        peerId: PeerId.parse('33333333-3333-4333-8333-333333333333'),
+      );
+      final m2 = CRDTMapHandler<String>(r2, 'm');
+      r2
+        ..importChanges(changesB)
+        ..importChanges(changesA);
+
+      expect(m1.value['k'], m2.value['k']);
     });
   });
 }

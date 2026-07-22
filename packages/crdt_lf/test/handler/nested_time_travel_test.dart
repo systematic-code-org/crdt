@@ -12,8 +12,12 @@ void main() {
         ..insert(1, 'B'); // change 3
 
       final session = doc.toTimeTravel();
-      final viewRoot =
-          session.getHandler((d) => CRDTMapRefHandler(d, 'root'));
+      // getHandler's second type parameter is the handler's cached state type,
+      // which for CRDTMapRefHandler is the library-private tagged-entry map and
+      // cannot be named here. Inference resolves it correctly; strict-inference
+      // still flags the un-annotated call.
+      // ignore: inference_failure_on_function_invocation
+      final viewRoot = session.getHandler((d) => CRDTMapRefHandler(d, 'root'));
 
       expect(session.length, 3);
       expect(viewRoot.resolved, {'title': 'AB'});
