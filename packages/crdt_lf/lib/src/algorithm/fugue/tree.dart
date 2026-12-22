@@ -87,50 +87,58 @@ class FugueTree<T> {
   /// history so a pruned tombstone's id is never re-minted.
   Iterable<FugueElementID> get allNodeIds => _nodes.keys;
 
-  /// Traverses the tree starting from the specified node
-  ///
-  /// Visits recursively the left children,
-  /// then the node itself, then the right children
-  /// Collects the non-deleted values (different from `⊥`)
+  /// Collects the non-deleted values (different from `⊥`) of the subtree of
+  /// [nodeID], in order.
   List<K> _traverse<K>(
     FugueElementID nodeID,
     K Function(FugueValueNode<T> node) transform,
   ) {
     final result = <K>[];
-
-    if (!_nodes.containsKey(nodeID)) {
-      return result;
-    }
-
-    final nodeTriple = _nodes[nodeID]!;
-    final node = nodeTriple.node;
-    final leftChildren = nodeTriple.leftChildren;
-    final rightChildren = nodeTriple.rightChildren;
-
-    // Recursively visit left children
-    for (final childID in leftChildren) {
-      result.addAll(_traverse<K>(childID, transform));
-    }
-
-    // Visit the node itself if not deleted
-    final value = node.value;
-    if (value != null) {
-      result.add(
-        transform(
-          FugueValueNode(
-            id: node.id,
-            value: value,
-          ),
-        ),
-      );
-    }
-
-    // Recursively visit right children
-    for (final childID in rightChildren) {
-      result.addAll(_traverse<K>(childID, transform));
-    }
-
+    _visitInOrder(nodeID, (node) {
+      final value = node.value;
+      if (value != null) {
+        result.add(transform(FugueValueNode(id: node.id, value: value)));
+      }
+    });
     return result;
+  }
+
+  /// Visits the subtree of [start] in order: the left children, then the node
+  /// itself, then the right children. Tombstones are visited too.
+  ///
+  /// Keeps its own stack. A run of inserted text is a chain as deep as the
+  /// run is long, so a recursive walk overflows the call stack.
+  void _visitInOrder(
+    FugueElementID start,
+    void Function(FugueNode<T> node) visit,
+  ) {
+    final ids = <FugueElementID>[start];
+    // Beside each id: the left children are done, the node itself is next.
+    final expanded = <bool>[false];
+    void push(FugueElementID id, {required bool isExpanded}) {
+      ids.add(id);
+      expanded.add(isExpanded);
+    }
+
+    while (ids.isNotEmpty) {
+      final id = ids.removeLast();
+      final isExpanded = expanded.removeLast();
+      final triple = _nodes[id];
+      if (triple == null) {
+        continue;
+      }
+      if (!isExpanded && triple.leftChildren.isNotEmpty) {
+        push(id, isExpanded: true);
+        for (final childID in triple.leftChildren.reversed) {
+          push(childID, isExpanded: false);
+        }
+        continue;
+      }
+      visit(triple.node);
+      for (final childID in triple.rightChildren.reversed) {
+        push(childID, isExpanded: false);
+      }
+    }
   }
 
   /// Inserts a list of nodes into the tree at the specified index.
@@ -436,31 +444,14 @@ class FugueTree<T> {
   void _rebuildIndex() {
     final ids = <FugueElementID>[];
     final live = <bool>[];
-    _collectStructuralInOrder(_rootID, ids, live);
+    // Every structural node except the root, tombstones included.
+    _visitInOrder(_rootID, (node) {
+      if (node.id != _rootID) {
+        ids.add(node.id);
+        live.add(node.value != null);
+      }
+    });
     _index.bulkBuild(ids, live);
-  }
-
-  /// In-order traversal collecting **all** structural nodes except the root
-  /// (tombstones included), as parallel id/liveness lists for [_index].
-  void _collectStructuralInOrder(
-    FugueElementID nodeID,
-    List<FugueElementID> ids,
-    List<bool> live,
-  ) {
-    final triple = _nodes[nodeID];
-    if (triple == null) {
-      return;
-    }
-    for (final childID in triple.leftChildren) {
-      _collectStructuralInOrder(childID, ids, live);
-    }
-    if (nodeID != _rootID) {
-      ids.add(nodeID);
-      live.add(triple.node.value != null);
-    }
-    for (final childID in triple.rightChildren) {
-      _collectStructuralInOrder(childID, ids, live);
-    }
   }
 
   /// Finds the node at the specified [position], or a null id if [position] is
