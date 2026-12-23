@@ -113,7 +113,9 @@ void main() {
         expect(recon.importSnapshot(snapshot), isTrue);
         expect(mapRecon.value['k'], 'first');
 
-        // A new local set on top replaces it.
+        // A new local set on top replaces it. Importing a snapshot does not
+        // move the clock, so a set in the same millisecond could lose to it.
+        _tickDocClock(recon);
         mapRecon.set('k', 'second');
         expect(mapRecon.value['k'], 'second');
       },

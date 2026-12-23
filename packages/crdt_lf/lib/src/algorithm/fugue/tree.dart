@@ -182,14 +182,30 @@ class FugueTree<T> {
     }
 
     var previousID = leftOrigin;
+    // A node that was not in the tree before has no descendants, so
+    // [rightOrigin] cannot be one: no need to climb from it for each node.
+    var previousIsNew = false;
     for (final node in nodes) {
-      insert(
-        newID: node.id,
-        value: node.value,
-        leftOrigin: previousID,
-        rightOrigin: rightOrigin,
-      );
+      final isNew = !_nodes.containsKey(node.id);
+      if (previousIsNew) {
+        _addNodeToTree(
+          FugueNode<T>(
+            id: node.id,
+            value: node.value,
+            parentID: previousID,
+            side: FugueSide.right,
+          ),
+        );
+      } else {
+        insert(
+          newID: node.id,
+          value: node.value,
+          leftOrigin: previousID,
+          rightOrigin: rightOrigin,
+        );
+      }
       previousID = node.id;
+      previousIsNew = isNew;
     }
   }
 
