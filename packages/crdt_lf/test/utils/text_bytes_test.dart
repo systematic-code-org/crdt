@@ -45,7 +45,7 @@ void main() {
   test('any units come back, also lone halves', () {
     final random = Random(1);
     const units = [0x41, 0xE9, 0x4E2D, 0xD7FF, 0xD800, 0xD83D, 0xDBFF];
-    const more = [0xDC00, 0xDE00, 0xDFFF, 0xE000, 0xFFFD, 0xFFFF];
+    const more = [0xDC00, 0xDE00, 0xDFFF, 0xE000, 0xFEFF, 0xFFFD, 0xFFFF];
     final all = [...units, ...more];
     for (var i = 0; i < 2000; i++) {
       final text = String.fromCharCodes([
@@ -54,6 +54,31 @@ void main() {
       ]);
       expect(decodeText(encodeText(text)).codeUnits, text.codeUnits);
     }
+  });
+
+  test('U+FEFF is a character, wherever it stands', () {
+    for (final text in [
+      '\uFEFF',
+      '\uFEFF\uFEFF',
+      '\uFEFFab',
+      'a\uFEFFb',
+      '\uD83D\uFEFFb',
+      '\uFEFF\uD83D\uFEFF',
+    ]) {
+      expect(decodeText(encodeText(text)).codeUnits, text.codeUnits);
+    }
+
+    final doc = CRDTDocument(peerId: PeerId.generate());
+    open(doc).insert(0, 'ab\uFEFFcd😀');
+    final copy = CRDTDocument(peerId: PeerId.generate());
+    final text = open(copy);
+    copy.importChanges([
+      for (final change in doc.exportChanges())
+        Change.fromBytes(change.toBytes()),
+    ]);
+    expect(text.length, 7);
+    text.insert(4, '|');
+    expect(text.value, 'ab\uFEFFc|d😀');
   });
 
   test('broken bytes are refused', () {

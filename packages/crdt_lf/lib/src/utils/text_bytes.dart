@@ -41,7 +41,7 @@ String decodeText(Uint8List bytes) {
       throw const FormatException('Malformed half character');
     }
     out
-      ..write(utf8.decode(Uint8List.sublistView(bytes, start, i)))
+      ..write(_decodeUtf8(Uint8List.sublistView(bytes, start, i)))
       ..writeCharCode(
         0xD000 | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F),
       );
@@ -49,10 +49,22 @@ String decodeText(Uint8List bytes) {
     i += 2;
   }
   if (start == 0) {
-    return utf8.decode(bytes);
+    return _decodeUtf8(bytes);
   }
-  out.write(utf8.decode(Uint8List.sublistView(bytes, start)));
+  out.write(_decodeUtf8(Uint8List.sublistView(bytes, start)));
   return out.toString();
+}
+
+/// `utf8.decode` takes a leading U+FEFF for a byte order mark and drops it. In
+/// a text it is a character like any other: without it every later offset
+/// would be one too small.
+String _decodeUtf8(Uint8List bytes) {
+  final text = utf8.decode(bytes);
+  final hasMark = bytes.length >= 3 &&
+      bytes[0] == 0xEF &&
+      bytes[1] == 0xBB &&
+      bytes[2] == 0xBF;
+  return hasMark ? '\uFEFF$text' : text;
 }
 
 /// Whether [offset] lies between the two halves of one character of [text].
