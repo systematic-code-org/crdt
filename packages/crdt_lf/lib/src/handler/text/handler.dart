@@ -1,9 +1,9 @@
-import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crdt_lf/crdt_lf.dart';
 import 'package:crdt_lf/src/handler/handler_type.dart';
+import 'package:crdt_lf/src/utils/text_bytes.dart';
 
 part 'operation.dart';
 
@@ -139,7 +139,7 @@ class CRDTTextHandler extends Handler<String> {
 
   @override
   Uint8List getSnapshotState() {
-    return Uint8List.fromList(utf8.encode(value));
+    return encodeText(value);
   }
 
   /// Gets the length of the text
@@ -342,7 +342,7 @@ class CRDTTextHandler extends Handler<String> {
     if (snapshot == null) {
       return '';
     }
-    return utf8.decode(snapshot);
+    return decodeText(snapshot);
   }
 
   /// Returns a string representation of this text

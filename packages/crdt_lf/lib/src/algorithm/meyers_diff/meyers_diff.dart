@@ -1,10 +1,16 @@
 import 'dart:math' as math;
 
 // ignore: always_use_package_imports does not work with this file
+import '../../utils/text_bytes.dart';
+// ignore: always_use_package_imports does not work with this file
 import 'ops.dart';
 
 /// Compute Myers diff between two strings and return coalesced segments of
 /// Equal, Insert, and Remove operations.
+///
+/// Offsets count UTF-16 units, but no segment starts or ends inside a
+/// character: changing one emoji into another replaces the whole character,
+/// also where the two share a half.
 ///
 /// ```dart
 /// print(myersDiff('Hello', 'Hello')); // Prints 1 diff segment with op equal
@@ -100,8 +106,8 @@ List<DiffSegment> myersDiff(String oldText, String newText) {
       ),
     );
   } else if (aMid.isNotEmpty || bMid.isNotEmpty) {
-    final a = aMid.codeUnits;
-    final b = bMid.codeUnits;
+    final a = aMid.runes.toList();
+    final b = bMid.runes.toList();
     final edits = _shortestEditScript(a, b);
     segments.addAll(_coalesce(a, b, edits, prefixLen, prefixLen));
   }
@@ -133,7 +139,7 @@ int _commonPrefix(String a, String b) {
     }
     i++;
   }
-  return i;
+  return splitsCharacter(a, i) || splitsCharacter(b, i) ? i - 1 : i;
 }
 
 int _commonSuffix(String a, String b, int skipPrefix) {
@@ -147,7 +153,9 @@ int _commonSuffix(String a, String b, int skipPrefix) {
     }
     i++;
   }
-  return i;
+  return splitsCharacter(a, a.length - i) || splitsCharacter(b, b.length - i)
+      ? i - 1
+      : i;
 }
 
 /// Internal representation of an edit along the SES: Delete or Insert.
@@ -165,7 +173,7 @@ class _Edit {
   final int y;
 }
 
-/// Myers shortest edit script for two sequences of code units.
+/// Myers shortest edit script for two sequences of characters.
 List<_Edit> _shortestEditScript(List<int> a, List<int> b) {
   final n = a.length;
   final m = b.length;
@@ -251,18 +259,24 @@ List<DiffSegment> _coalesce(
   final out = <DiffSegment>[];
   var ax = 0;
   var by = 0;
+  // The same places counted in UTF-16 units.
+  var oldAt = oldOffset;
+  var newAt = newOffset;
 
-  void push(
-    DiffOp op,
-    String text,
-    int oldStart,
-    int oldEnd,
-    int newStart,
-    int newEnd,
-  ) {
+  void push(DiffOp op, String text) {
     if (text.isEmpty) {
       return;
     }
+    final oldStart = oldAt;
+    final newStart = newAt;
+    if (op != DiffOp.insert) {
+      oldAt += text.length;
+    }
+    if (op != DiffOp.remove) {
+      newAt += text.length;
+    }
+    final oldEnd = oldAt;
+    final newEnd = newAt;
     if (out.isNotEmpty && out.last.op == op) {
       final last = out.last;
       out[out.length - 1] = DiffSegment(
@@ -291,39 +305,15 @@ List<DiffSegment> _coalesce(
     final x = e.x;
     final y = e.y;
     if (ax < x && by < y) {
-      final shared = String.fromCharCodes(a.getRange(ax, x));
-      push(
-        DiffOp.equal,
-        shared,
-        oldOffset + ax,
-        oldOffset + x,
-        newOffset + by,
-        newOffset + y,
-      );
+      push(DiffOp.equal, String.fromCharCodes(a.getRange(ax, x)));
       ax = x;
       by = y;
     }
     if (e.kind == _EditKind.delete) {
-      final del = String.fromCharCodes(a.getRange(ax, ax + 1));
-      push(
-        DiffOp.remove,
-        del,
-        oldOffset + ax,
-        oldOffset + ax + 1,
-        newOffset + by,
-        newOffset + by,
-      );
+      push(DiffOp.remove, String.fromCharCode(a[ax]));
       ax += 1;
     } else {
-      final ins = String.fromCharCodes(b.getRange(by, by + 1));
-      push(
-        DiffOp.insert,
-        ins,
-        oldOffset + ax,
-        oldOffset + ax,
-        newOffset + by,
-        newOffset + by + 1,
-      );
+      push(DiffOp.insert, String.fromCharCode(b[by]));
       by += 1;
     }
   }

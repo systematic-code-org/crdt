@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:crdt_lf/crdt_lf.dart';
 import 'package:crdt_lf/src/handler/fugue/fugue_sequence_handler.dart';
 import 'package:crdt_lf/src/handler/handler_type.dart';
+import 'package:crdt_lf/src/utils/text_bytes.dart';
 
 part 'operation.dart';
 
@@ -271,12 +272,12 @@ class CRDTFugueTextHandler
 
   @override
   Uint8List encodeValue(String value) {
-    return Uint8List.fromList(utf8.encode(value));
+    return encodeText(value);
   }
 
   @override
   String decodeValue(Uint8List bytes) {
-    return utf8.decode(bytes);
+    return decodeText(bytes);
   }
 
   /// Returns a text representation of this handler
