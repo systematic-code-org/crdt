@@ -72,6 +72,9 @@ class FugueState<T, V> {
   /// arithmetic, which would be wrong the moment more than one item in a
   /// batch operation is deleted/inserted (see Global Constraints). A no-op
   /// when nothing is cached yet, same reasoning as [noteInserted].
+  ///
+  /// For one deletion among other edits; a delete of many goes through
+  /// [noteAllDeleted].
   void noteDeleted(FugueElementID id) {
     final cached = _cachedNodes;
     if (cached == null) {
@@ -80,6 +83,24 @@ class FugueState<T, V> {
     final index = cached.indexWhere((node) => node.id == id);
     if (index != -1) {
       cached.removeAt(index);
+      _cachedValue = null;
+    }
+  }
+
+  /// Reports that the nodes with [ids] were just deleted in the tree.
+  ///
+  /// One pass over the cached list for all of them: a pass for each would
+  /// take time growing with the number deleted times the length, which
+  /// freezes a large delete.
+  void noteAllDeleted(Iterable<FugueElementID> ids) {
+    final cached = _cachedNodes;
+    if (cached == null) {
+      return;
+    }
+    final deleted = ids.toSet();
+    final before = cached.length;
+    cached.removeWhere((node) => deleted.contains(node.id));
+    if (cached.length != before) {
       _cachedValue = null;
     }
   }

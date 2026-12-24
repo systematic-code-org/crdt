@@ -143,8 +143,8 @@ class CRDTFugueListHandler<T>
     } else if (operation is _FugueListDeleteOperation<T>) {
       for (final item in operation.items) {
         tree.delete(item.nodeID);
-        state.noteDeleted(item.nodeID);
       }
+      state.noteAllDeleted(operation.items.map((item) => item.nodeID));
     } else if (operation is _FugueListUpdateOperation<T>) {
       for (final item in operation.items) {
         tree.update(

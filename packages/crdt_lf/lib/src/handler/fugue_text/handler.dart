@@ -231,8 +231,8 @@ class CRDTFugueTextHandler
     } else if (operation is _FugueTextDeleteOperation) {
       for (final item in operation.items) {
         tree.delete(item.nodeID);
-        state.noteDeleted(item.nodeID);
       }
+      state.noteAllDeleted(operation.items.map((item) => item.nodeID));
     } else if (operation is _FugueTextUpdateOperation) {
       for (final item in operation.items) {
         tree.update(
